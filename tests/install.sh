@@ -30,6 +30,7 @@ mkdir -p "$TEMP/project with spaces"
 cd "$TEMP/project with spaces" || exit 1
 export HOME="$TEMP/home with spaces" XDG_DATA_HOME="$TEMP/data with spaces"
 export XDG_CACHE_HOME="$TEMP/cache with spaces" XDG_CONFIG_HOME="$TEMP/config" XDG_STATE_HOME="$TEMP/state"
+unset JAVA_HOME
 mkdir -p "$HOME" "$TEMP/bin"
 TOOLS=$TEMP/bin
 export MSYS=winsymlinks:nativestrict
@@ -273,8 +274,9 @@ inventory_checks() {
     rm "$base/21+1-vendor/.jvm-manifest"
     printf 'broken manifest\n' > "$base/21+2-other/.jvm-manifest"
     before=$(< "$TEST_LOG")
-    run 0 list; contains '21+1-vendor'; contains '(manifest missing)'; contains '(manifest invalid)'
-    awk -F '\t+' 'NR>1 && (NF!=2 || $2 !~ /^\(manifest (missing|invalid)\)$/) {exit 1}' "$TEMP/out" || fail 'unknown metadata displayed for a bad manifest'
+    run 0 list -h; contains '21+1-vendor'; contains '(manifest missing)'; contains '(manifest invalid)'
+    awk -F '\t+' 'NR>1 && (NF<3 || NF>4 || (NF==4 && $3!="global") ||
+        $2 !~ /^\(manifest (missing|invalid)\)$/ || $NF !~ /\/jdks\//) {exit 1}' "$TEMP/out" || fail 'unknown metadata displayed for a bad manifest'
     run 0 list 21+1-vendor; contains '(manifest missing)'
     run 1 list 21; diagnostic 'No JDK found matching:'
     run 1 list vendor; diagnostic 'No JDK found matching:'
@@ -299,8 +301,8 @@ inventory_checks() {
     mkdir "$base/.manual" "$base/23+1-empty"
     printf 'ordinary file\n' > "$base/99+1-file"
     ln -s "$HOME" "$base/99+1-link"
-    run 0 list; contains 'custom JDK'; contains '.manual'; contains '23+1-empty'
-    awk -F '\t+' '$1==".manual" || $1=="23+1-empty" {if (NF!=2 || $2!="(invalid JDK)") exit 1}' "$TEMP/out" || fail 'invalid launcher layout did not take precedence over manifest status'
+    run 0 list -h; contains 'custom JDK'; contains '.manual'; contains '23+1-empty'
+    awk -F '\t+' '$1==".manual" || $1=="23+1-empty" {if ($2!="(invalid JDK)" || $NF !~ /\/jdks\//) exit 1}' "$TEMP/out" || fail 'invalid launcher layout did not take precedence over manifest status'
     [[ $(< "$TEMP/out") != *99+1-* ]] || fail 'file or directory link listed as an installation'
     run 1 uninstall 99+1-link; diagnostic 'No JDK found matching:'
     run 0 home 'custom JDK'; contains '/custom JDK'
@@ -1077,7 +1079,10 @@ type_checks() {
     before=$(< "$TEST_LOG")
     rm -rf -- "$XDG_CACHE_HOME/jvm"
     run 0 list
-    awk -F '\t+' 'NR==1 && (NF!=5 || $5!="DEFAULT") {exit 1}' "$TEMP/out" || fail 'TYPE in installed listing'
+    awk -F '\t+' 'NR==1 && (NF!=5 || $5!="DEFAULT") {exit 1}' "$TEMP/out" || fail 'unexpected default listing columns'
+    run 0 list -h
+    awk -F '\t+' 'NR==1 && (NF!=6 || $5!="DEFAULT" || $6!="JDK HOME") {exit 1}' "$TEMP/out" || fail 'unexpected installed listing columns'
+    run 2 available -h; diagnostic 'unsupported flag'
     run 1 home vendor-21
     [[ $(< "$TEMP/err") != *TYPE* ]] || fail 'TYPE in local ambiguity'
     [ "$(< "$TEST_LOG")" = "$before" ] || fail 'local listings used networking'
@@ -1196,8 +1201,8 @@ range_checks() {
     run 0 home 21+; contains '/21+1-other-vendor'
     run 0 install 21+; diagnostic 'Already installed 21+1-other-vendor'
     [ "$(< "$TEST_LOG")" = "$before" ] || fail 'offline-first range checked for newer remote JDK'
-    run 0 install temurin-21+; diagnostic 'Successfully installed 25+1-temurin'
-    run 0 home temurin-21+; contains '/25+1-temurin'
+    run 0 home temurin-21+; contains '/25+1-temurin'; diagnostic 'Successfully installed 25+1-temurin'
+    run 0 install temurin-21+; diagnostic 'Already installed 25+1-temurin'
     run 1 env 26+; diagnostic 'No JDK found matching'
     check 'range install-on-demand stays offline-first and continues with the installed ID'
     reset

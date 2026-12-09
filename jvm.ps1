@@ -36,7 +36,6 @@ $script:JdksPath = $null
 $script:CachePath = $null
 $script:HostReady = $false
 $script:WorkPath = $null
-$script:StagePath = $null
 $script:CurrentDefault = $null
 $script:ProjectConfig = $null
 $script:GlobalConfig = $null
@@ -441,8 +440,9 @@ function Get-ConfigFile {
         $value = $line.Substring($separator + 1).Trim()
         if ($key -eq 'java') {
             $selector = Get-Selector $value
+            $environmentAlias = $script:AllowEnvironmentAliases -and $value -cin @('path', 'home')
             if ($seen.java -or -not $value -or $value.Length -gt 180 -or
-                $selector.Kind -notin @('id', 'major', 'distro-major', 'range')) {
+                (-not $environmentAlias -and $selector.Kind -notin @('id', 'major', 'distro-major', 'range'))) {
                 Stop-Jvm "duplicate or invalid java setting: $Path"
             }
             $seen.java = $true; $values.java = $value
@@ -484,17 +484,22 @@ function Get-InstallationDistro {
 }
 
 function Get-InternalManifestRow {
-    param([string]$Directory)
-    $id = Split-Path -Leaf $Directory
+    param([string]$Directory, [switch]$External)
     $manifest = Join-Path $Directory '.jvm-manifest'
-    if (-not (Test-SafeId $id) -or -not (Test-Path -LiteralPath $manifest -PathType Leaf)) { return $null }
+    if (-not [IO.File]::Exists($manifest)) { return $null }
     $lines = [IO.File]::ReadAllLines($manifest)
     if ($lines.Count -ne 3 -or $lines[0] -cne 'jvm-manifest-v1') { return $null }
     $fields = $lines[1].Split([char]9)
     if ($fields.Count -lt 15 -or -not (Test-EligibleIndexRow $fields)) { return $null }
     $major = ConvertTo-Major $fields[7]
-    if (-not $major -or (Get-InstallId $fields[8] $fields[6] $major) -cne $id -or
-        $fields[13] -notmatch '^[0-9a-fA-F]{64}$') { return $null }
+    $id = Get-InstallId $fields[8] $fields[6] $major
+    if (-not $major -or -not (Test-SafeId $id) -or $fields[13] -notmatch '^[0-9a-fA-F]{64}$') {
+        return $null
+    }
+    if ($External) {
+        if (-not (Test-Major $major) -or $fields[6] -cnotmatch '^[a-z][a-z0-9-]*$' -or
+            $fields[7] -cnotmatch '^[0-9][a-zA-Z0-9._+-]*$') { return $null }
+    } elseif ($id -cne (Split-Path -Leaf $Directory)) { return $null }
     return [pscustomobject]@{
         Id = $id; Distro = $fields[6]; Version = $fields[8]; JVM = $fields[4]
         OS = $fields[1]; Arch = $fields[2]; Status = '.'
@@ -502,6 +507,80 @@ function Get-InternalManifestRow {
         Format = $fields[9]; Size = $fields[12]; JavaVersion = $fields[7]
         Major = $major; Source = $lines[1]
     }
+}
+
+function Get-ReleaseJavaVersion {
+    param([string]$Directory)
+    $release = Join-Path $Directory 'release'
+    if (-not [IO.File]::Exists($release)) { return '' }
+    $version = ''
+    try {
+        foreach ($line in [IO.File]::ReadLines($release)) {
+            if (-not $line.StartsWith('JAVA_VERSION=', [StringComparison]::Ordinal)) { continue }
+            if ($version -or $line -cnotmatch '^JAVA_VERSION=(?:"([0-9][a-zA-Z0-9._+-]*)"|([0-9][a-zA-Z0-9._+-]*))$') {
+                return ''
+            }
+            $version = $Matches[1] + $Matches[2]
+            if (-not (Test-Major (ConvertTo-Major $version))) { return '' }
+        }
+    } catch [IO.IOException], [UnauthorizedAccessException] { return '' }
+    return $version
+}
+
+function Get-EnvironmentRows {
+    param([string]$Alias)
+    $pathRow = $null
+    foreach ($source in @('path', 'home')) {
+        if ($Alias -and $source -cne $Alias) { continue }
+        try {
+            if ($source -ceq 'path') {
+                $launcher = Get-Command java -CommandType Application, ExternalScript -ListImported -ErrorAction SilentlyContinue |
+                    Select-Object -First 1
+                if (-not $launcher) { continue }
+                $bin = Split-Path -Parent (Resolve-PhysicalPath $launcher.Path)
+                if ((Split-Path -Leaf $bin) -ine 'bin') { continue }
+                $homePath = Split-Path -Parent $bin
+            } else {
+                $value = [Environment]::GetEnvironmentVariable('JAVA_HOME')
+                if (-not $value) { continue }
+                $absolute = [IO.Path]::Combine((Get-Location).ProviderPath, $value)
+                if (-not [IO.Directory]::Exists($absolute)) { continue }
+                $homePath = Resolve-PhysicalPath $absolute
+            }
+            if (-not $homePath -or $homePath -match "[`t`r`n]") { continue }
+            if ($pathRow -and $pathRow.Home -ieq $homePath) {
+                $row = $pathRow.PSObject.Copy()
+                $row.Alias = $source
+            } else {
+                if (-not (Test-JdkLayout $homePath)) { continue }
+                $row = $null
+                if ([IO.File]::Exists((Join-Path $homePath '.jvm-manifest'))) {
+                    try {
+                        $managed = [IO.Directory]::Exists($script:JdksPath) -and
+                            (Split-Path -Parent $homePath) -ieq (Resolve-PhysicalPath $script:JdksPath)
+                        $row = Get-InternalManifestRow $homePath -External:(-not $managed)
+                    } catch [ComponentModel.Win32Exception], [IO.IOException], [UnauthorizedAccessException] { }
+                }
+                if (-not $row) {
+                    $version = Get-ReleaseJavaVersion $homePath
+                    $row = [pscustomobject]@{
+                        Id = ''; Distro = ''; JVM = ''; Status = '.'
+                        JavaVersion = $version; Major = ConvertTo-Major $version
+                    }
+                }
+                Add-Member -InputObject $row -NotePropertyMembers @{ Alias = $source; Home = $homePath }
+            }
+            if ($source -ceq 'path') { $pathRow = $row }
+            $row
+        } catch [ComponentModel.Win32Exception], [IO.IOException], [UnauthorizedAccessException],
+            [ArgumentException], [NotSupportedException] { continue }
+    }
+}
+
+function Stop-MissingEnvironmentAlias {
+    param([string]$Alias)
+    if ($Alias -ceq 'path') { Stop-Jvm 'no usable JDK for java on PATH' }
+    Stop-Jvm 'no usable JDK at JAVA_HOME'
 }
 
 function Test-CompleteInstallation {
@@ -542,15 +621,15 @@ function Get-LocalInventory {
         if (-not (Test-LocalId $id) -or ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             continue
         }
-        $row = Get-InternalManifestRow $directory.FullName
-        if ($row) { $row.Status = '.' }
-        elseif (-not (Test-JdkLayout $directory.FullName)) {
+        $row = $null
+        if (-not (Test-JdkLayout $directory.FullName)) {
             $row = [pscustomobject]@{
                 Id = $id; Distro = ''; Version = ''; JVM = ''; OS = ''; Arch = ''
                 Status = 'invalid JDK'; Url = ''; Sha = ''; Format = ''; Size = ''
                 JavaVersion = ''; Major = ''; Source = ''
             }
-        } else {
+        } else { $row = Get-InternalManifestRow $directory.FullName }
+        if (-not $row) {
             $status = 'manifest missing'
             if (Test-Path -LiteralPath (Join-Path $directory.FullName '.jvm-manifest')) {
                 $status = 'manifest invalid'
@@ -729,6 +808,9 @@ function Get-DefaultTargetId {
         $inventory = Resolve-PhysicalPath $script:JdksPath
     } catch {
         if ($Quiet) { return '' }
+        if ($_.Exception.InnerException -is [ComponentModel.Win32Exception]) {
+            Stop-Jvm "default JDK is missing or unusable: $link"
+        }
         throw
     }
     if (-not $target.StartsWith($inventory.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
@@ -869,13 +951,12 @@ function Initialize-ManagedDefault {
     }
 }
 
-function Resolve-Installed {
-    param([string]$Selector, [switch]$Probe)
-    $rows = @(Get-LocalInventory)
+function Get-PreferredManagedRow {
+    param([string]$Selector)
     $parsed = Get-Selector $Selector
     if ($parsed.Kind -eq 'major') {
         $reference = Join-Path $script:JdksPath $parsed.Major
-        if (Test-Path -LiteralPath $reference) {
+        if (Test-PathEntry $reference) {
             $id = Get-DefaultTargetId $parsed.Major
             $row = Get-UsableLocalRow $id
             if (-not $row -or $row.Major -cne $parsed.Major -or
@@ -893,6 +974,13 @@ function Resolve-Installed {
             Stop-Jvm "JDK has no usable java/javac launchers: $Selector"
         }
     }
+}
+
+function Resolve-Installed {
+    param([string]$Selector, [switch]$Probe)
+    $preferred = Get-PreferredManagedRow $Selector
+    if ($preferred) { return $preferred }
+    $rows = @(Get-LocalInventory)
     $matches = @(Get-Matches $rows $Selector -Probe:$Probe)
     if (-not $matches.Count) { return $null }
     return $matches[0]
@@ -906,10 +994,12 @@ function Select-RangeRow {
 }
 
 function Format-Inventory {
-    param([object[]]$Rows)
-    $current = Get-DefaultTargetId 'default' -Quiet
+    param([object[]]$Rows, [switch]$List, [switch]$ShowHome)
+    $managed = @($Rows | Where-Object { -not $_.Alias })
+    $current = ''
+    if ($managed.Count) { $current = Get-DefaultTargetId 'default' -Quiet }
     $majorDefaults = @{}
-    foreach ($row in $Rows) {
+    foreach ($row in $managed) {
         if ($row.Major -and -not $majorDefaults.ContainsKey($row.Major)) {
             $target = Get-DefaultTargetId $row.Major -Quiet
             if ($target) { $majorDefaults[$row.Major] = $target }
@@ -918,24 +1008,37 @@ function Format-Inventory {
     $display = New-Object System.Collections.Generic.List[object]
     $display.Add([pscustomobject]@{
         ID = 'ID'; DISTRIBUTION = 'DISTRIBUTION'; VERSION = 'VERSION'; JVM = 'JVM'; DEFAULT = 'DEFAULT'
+        'JDK HOME' = 'JDK HOME'
     })
+    $root = ''
+    if ($ShowHome -and $managed.Count) { $root = Resolve-PhysicalPath $script:JdksPath }
     foreach ($row in $Rows) {
-        if ($row.Status -ne '.') {
+        if ($row.Status -ne '.' -and -not $List) {
             $display.Add([pscustomobject]@{ ID = $row.Id; DISTRIBUTION = ''
                 VERSION = ''; JVM = ''; DEFAULT = ''; Status = $row.Status })
             continue
         }
         $marks = @()
-        if ($row.Id -ceq $current) { $marks += 'global' }
-        if ($majorDefaults.ContainsKey($row.Major) -and $row.Id -ceq $majorDefaults[$row.Major]) {
-            $marks += $row.Major
+        if (-not $row.Alias) {
+            if ($row.Id -ceq $current) { $marks += 'global' }
+            if ($row.Major -and $majorDefaults.ContainsKey($row.Major) -and $row.Id -ceq $majorDefaults[$row.Major]) {
+                $marks += $row.Major
+            }
         }
+        $id = $row.Id
+        $homePath = ''
+        if ($row.Alias) { $id = $row.Alias; $homePath = $row.Home }
+        elseif ($ShowHome) { $homePath = Join-Path $root $id }
+        $distribution = $row.Distro
+        if ($row.Status -ne '.') { $distribution = "($($row.Status))" }
         $display.Add([pscustomobject]@{
-            ID = $row.Id; DISTRIBUTION = $row.Distro; VERSION = $row.JavaVersion
-            JVM = $row.JVM; DEFAULT = ($marks -join ',')
+            ID = $id; DISTRIBUTION = $distribution; VERSION = $row.JavaVersion
+            JVM = $row.JVM; DEFAULT = ($marks -join ','); 'JDK HOME' = $homePath
         })
     }
-    Get-TabTable $display.ToArray() @('ID', 'DISTRIBUTION', 'VERSION', 'JVM', 'DEFAULT')
+    $columns = @('ID', 'DISTRIBUTION', 'VERSION', 'JVM', 'DEFAULT')
+    if ($ShowHome) { $columns += 'JDK HOME' }
+    Get-TabTable $display.ToArray() $columns
 }
 
 function Invoke-Available {
@@ -989,7 +1092,7 @@ function Invoke-Available {
 }
 
 function Invoke-List {
-    param([string]$Selector)
+    param([string]$Selector, [switch]$ShowHome)
     if ($Selector.Length -gt 180) { Stop-Jvm 'selector is too long' 2 }
     $parsed = Get-Selector $Selector
     $valid = $parsed.Kind -in @('empty', 'major', 'distro', 'distro-major', 'range', 'id')
@@ -997,13 +1100,32 @@ function Invoke-List {
         Stop-Jvm 'selector must be a major, distro, distro-major, or version range' 2
     }
     Initialize-Host
+    if ($Selector -cin @('path', 'home')) {
+        $environment = @(Get-EnvironmentRows $Selector)
+        if (-not $environment.Count) { Stop-MissingEnvironmentAlias $Selector }
+        Format-Inventory $environment -List -ShowHome:$ShowHome
+        return
+    }
     $rows = @(Get-LocalInventory)
-    if (-not $rows.Count) {
+    $environment = @(Get-EnvironmentRows)
+    if (-not ($rows.Count + $environment.Count)) {
         Write-Output ("No JDKs are installed. Use 'install' to install one")
         return
     }
-    $matches = @(Get-Matches $rows $Selector -Listing)
-    Format-Inventory $matches
+    if ($Selector) {
+        $rows = @(Get-Matches $rows $Selector -Listing -Probe)
+        $environment = @(Get-Matches $environment $Selector -Listing -Probe)
+        if (-not ($rows.Count + $environment.Count)) { Stop-Jvm "No JDK found matching: $Selector" }
+    }
+    # Pad the length of each numeric component to sort 21.0.10 after 21.0.9.
+    # Inventory order is independent of this display sort.
+    $rows = @($rows | Sort-Object -Descending -Property { $_.Major.Length }, { $_.Major }, {
+        [regex]::Replace(($_.JavaVersion -creplace '^1\.', ''), '[0-9]+', {
+            param($part)
+            '{0:D6}:{1}' -f $part.Length, $part.Value
+        })
+    }, @{ Expression = { $_.Id }; Ascending = $true })
+    Format-Inventory ($environment + $rows) -List -ShowHome:$ShowHome
 }
 
 function Get-DownloadDigest {
@@ -1150,7 +1272,7 @@ function Expand-SafeTar {
 
 function Expand-JdkArchive {
     param([string]$Archive, [string]$Format)
-    $unpacked = Join-Path $script:StagePath 'unpacked'
+    $unpacked = Join-Path $script:WorkPath 'unpacked'
     [void][IO.Directory]::CreateDirectory($unpacked)
     if ($Format -eq 'zip') { Expand-SafeZip $Archive $unpacked }
     else { Expand-SafeTar $Archive $unpacked }
@@ -1158,7 +1280,6 @@ function Expand-JdkArchive {
     $directories = @((Get-Item -LiteralPath $unpacked)) + @(Get-ChildItem -LiteralPath $unpacked -Directory -Recurse)
     foreach ($directory in $directories) {
         $candidate = $directory.FullName
-        if ((Split-Path -Leaf $candidate) -eq 'bin') { $candidate = Split-Path -Parent $candidate }
         if (Test-JdkLayout $candidate) { $candidates.Add($candidate) }
     }
     if ($candidates.Count -ne 1) {
@@ -1199,9 +1320,9 @@ function Test-ReleasePlatform {
 }
 
 function Write-InstallationManifest {
-    param([string]$Home, [string]$SourceRow)
+    param([string]$HomePath, [string]$SourceRow)
     $contents = "jvm-manifest-v1`n$SourceRow`n`n"
-    [IO.File]::WriteAllText((Join-Path $Home '.jvm-manifest'), $contents,
+    [IO.File]::WriteAllText((Join-Path $HomePath '.jvm-manifest'), $contents,
         [Text.UTF8Encoding]::new($false))
 }
 
@@ -1328,7 +1449,9 @@ function Resolve-Selection {
         return $row
     }
     $id = Install-Jdk $Selector '' $ExpectedMajor -UseConfig:$UseConfig
-    return Get-UsableLocalRow $id
+    $row = Get-UsableLocalRow $id
+    if (-not $row) { Stop-Jvm "JDK has no usable java/javac launchers: $id" }
+    return $row
 }
 
 function Invoke-Default {
@@ -1357,12 +1480,28 @@ function Invoke-Default {
 }
 
 function Resolve-Home {
-    param([string]$Selector, [string]$OriginalSelector = $Selector, [switch]$Physical)
+    param([string]$Selector, [switch]$Physical)
     Initialize-Host
     if ($Selector) {
-        $row = Resolve-Installed $Selector
-        if (-not $Physical -and (Test-Major $OriginalSelector)) {
-            $link = Join-Path $script:JdksPath $OriginalSelector
+        if ($Selector -cin @('path', 'home')) {
+            $environment = Get-EnvironmentRows $Selector
+            if (-not $environment) { Stop-MissingEnvironmentAlias $Selector }
+            return [pscustomobject]@{ Home = $environment.Home; Row = $environment }
+        }
+        $row = Get-PreferredManagedRow $Selector
+        if (-not $row -or (Test-Major $Selector)) {
+            $environment = @(Get-EnvironmentRows)
+            $best = $null
+            foreach ($candidate in @(Get-Matches $environment $Selector -Listing -Probe)) {
+                if (-not $best -or (Compare-Major $candidate.Major $best.Major) -gt 0) {
+                    $best = $candidate
+                }
+            }
+            if ($best) { return [pscustomobject]@{ Home = $best.Home; Row = $best } }
+        }
+        if (-not $row) { $row = Resolve-Selection $Selector -UseConfig }
+        if (-not $Physical -and (Test-Major $Selector)) {
+            $link = Join-Path $script:JdksPath $Selector
             if ((Test-Path -LiteralPath $link) -and
                 (Resolve-PhysicalPath $link) -ieq
                 (Resolve-PhysicalPath (Join-Path $script:JdksPath $row.Id))) {
@@ -1415,9 +1554,9 @@ function Get-EnvironmentInvocationPath {
 }
 
 function Invoke-HomeOrEnvironment {
-    param([string]$Command, [string]$Selector, [string]$OriginalSelector,
+    param([string]$Command, [string]$Selector,
         [switch]$ForcePath, [string[]]$OriginalArguments)
-    $resolved = Resolve-Home $Selector $OriginalSelector
+    $resolved = Resolve-Home $Selector
     if ($Command -eq 'home') {
         Write-Output ($resolved.Home)
         return
@@ -1514,7 +1653,7 @@ function Find-Executable {
 
 function Invoke-JdkCommand {
     param([string]$Selector, [string[]]$CommandArguments)
-    $resolved = Resolve-Home $Selector $Selector -Physical
+    $resolved = Resolve-Home $Selector -Physical
     $selectedBin = Join-Path $resolved.Home 'bin'
     $commandPath = Find-Executable $CommandArguments[0] $selectedBin
     if (-not $commandPath) { Stop-Jvm "command not found: $($CommandArguments[0])" 127 }
@@ -1539,6 +1678,7 @@ function Invoke-JdkCommand {
     }
     $start.Arguments = $quoted -join ' '
     $start.EnvironmentVariables['JAVA_HOME'] = $resolved.Home
+    if ($resolved.Row.JVM -ceq 'graalvm') { $start.EnvironmentVariables['GRAALVM_HOME'] = $resolved.Home }
     $start.EnvironmentVariables['PATH'] = $selectedBin + ';' +
         [Environment]::GetEnvironmentVariable('PATH')
     $process = New-Object Diagnostics.Process
@@ -1673,33 +1813,38 @@ Commands:
   available, a [-t] [selector]        Show compatible JDKs available to download.
   install, i [-d] [-v] [selector]     Download, verify and install a JDK.
   uninstall, u <selector>             Remove an installed JDK.
-  list, l [selector]                  Show JDK folders and manifest status, offline.
+  list, l [-h] [selector]             Show environment and managed JDKs, even offline.
   default, d [<major>]                Query the global or Java-major default.
   default, d set [<major>] <selector> Set a persistent default.
-  home, h [selector]                  Print an installed JDK home or default path.
+  home, h [selector]                  Print the selected JDK home or a stable managed reference.
   env, e [-f] [selector]              Print environment assignments.
   exec, x <selector> [--] <command> [args...]  Run with a selected JDK.
   --help                              Show this help.
   --version                           Show the jvm version.
 
-default set/home/env/exec install automatically when no installed JDK matches.
-default queries are offline. After set: one argument is a selector; two are scope and selector.
-A scope major is a positive integer without leading zeros.
-exec requires a selector; _ uses project java, user java, default, then fallback.
-The _ placeholder is exclusive to exec/x and is not a configuration value.
-One optional -- immediately after the exec selector is skipped.
-The command and all later arguments are forwarded unchanged.
+default set installs a managed JDK when needed. Queries are offline.
+home/env/exec install on an ordinary selector with no local match.
+default set takes a selector or a positive major followed by a selector.
+exec _ uses project java, user java, default, then fallback.
+exec skips one optional -- after the selector and forwards all remaining arguments.
 
 Selectors:
   available/list: major (21), distro (temurin), or distro-major (temurin-21).
   install/uninstall/default/home/env/exec: full ID, major, or distro-major.
+  list/home/env/exec: path uses the active java on PATH; home uses JAVA_HOME.
+  home/env/exec prefer matching environment JDKs by major, with PATH winning ties.
+  Exact managed IDs keep precedence. Distro and full-ID matches need a manifest
+  for environment JDKs; a release file can supply unqualified Java versions.
+  list shows path, then home, then managed JDKs by descending major.
   Ranges (except uninstall): 21+, 21..26, temurin-21+; listings show all matches.
-  Ranges select the highest major, then its eligible default, then C ID order.
+  Managed ranges select the highest major, then its eligible default, then C ID order.
   Install ranges reuse local matches first; remote majors/ranges use configured distro or Temurin.
   Majors use java_version; IDs use version, with a Java-major prefix if needed.
+  A valid per-version default is the preferred managed match for a bare major.
 
 Options:
   -t  available: show release type/features in a final TYPE column.
+  -h  list: show physical paths in the JDK HOME column.
   -d  install: make the installed JDK the persistent default.
   -v  install: make the installed JDK the default for its Java major.
       Combine -d and -v to select both defaults (major first, then global).
@@ -1712,11 +1857,11 @@ Configuration (optional, literal key=value lines):
   Omitted home/env selectors and exec _ then use the installed default, or major {0} if it is absent.
 
 PowerShell examples:
-  jvm install
   jvm i -d temurin-21
-  jvm uninstall temurin-21
   jvm default set 21 temurin-21
-  jvm home 21
+  jvm list -h 21+
+  jvm home path
+  jvm exec home -- javac.exe -version
   iex (jvm env temurin-21)
   jvm x _ java.exe -version
 
@@ -1763,9 +1908,11 @@ function Invoke-Jvm {
     if ($command -notin @('available', 'install', 'uninstall', 'list', 'default', 'home', 'env', 'exec')) {
         Stop-Jvm 'usage: jvm <command> [selector]; use jvm --help' 2
     }
+    $script:AllowEnvironmentAliases = $command -in @('home', 'env', 'exec')
     $remaining = @($Arguments | Select-Object -Skip 1)
     if ($remaining.Count -eq 1 -and $remaining[0] -eq '--help') { Show-Help; return }
     $selector = ''; $option = ''; $majorOption = ''; $forcePath = $false; $showType = $false
+    $showHome = $false
     $commandArgs = @()
     if ($command -eq 'exec') {
         if (-not $remaining.Count -or -not $remaining[0]) {
@@ -1787,6 +1934,11 @@ function Invoke-Jvm {
     } else {
         for ($i = 0; $i -lt $remaining.Count; $i++) {
             $argument = [string]$remaining[$i]
+            if ($command -eq 'list' -and $argument -ceq '-h') {
+                if ($showHome) { Stop-Jvm 'duplicate flag' 2 }
+                $showHome = $true
+                continue
+            }
             if (($command -eq 'available' -and $argument -eq '-t') -or
                 ($command -eq 'env' -and $argument -eq '-f')) {
                 if (($command -eq 'available' -and $showType) -or
@@ -1811,6 +1963,7 @@ function Invoke-Jvm {
     if ($command -in @('install', 'home', 'env', 'exec', 'default', 'uninstall') -and $selector) {
         $parsed = Get-Selector $selector
         $valid = $parsed.Kind -in @('id', 'major', 'distro-major', 'range')
+        if ($script:AllowEnvironmentAliases -and $selector -cin @('path', 'home')) { $valid = $true }
         if ($command -eq 'uninstall' -and $parsed.Kind -eq 'range') { $valid = $false }
         if (-not $valid -and -not (Test-ExistingInstallationDirectory $selector)) {
             if ($command -eq 'default') {
@@ -1835,20 +1988,18 @@ function Invoke-Jvm {
             }
         }
     }
-    if ($selector -and $command -in @('default', 'home', 'env', 'exec')) {
-        $resolved = Resolve-Selection $selector $majorOption `
-            -UseConfig:($command -ne 'default')
-        $selectorForOutput = $selector
+    if ($selector -and $command -eq 'default') {
+        $resolved = Resolve-Selection $selector $majorOption
         $selector = $resolved.Id
-    } else { $selectorForOutput = $selector }
+    }
     switch ($command) {
         available { Invoke-Available $selector -ShowType:$showType }
-        list { Invoke-List $selector }
+        list { Invoke-List $selector -ShowHome:$showHome }
         install { [void](Install-Jdk $selector $option '' -UseConfig) }
         uninstall { Invoke-Uninstall $selector }
         default { Invoke-Default $selector $(if ($majorOption) { $majorOption } else { 'default' }) }
-        home { Invoke-HomeOrEnvironment 'home' $selector $selectorForOutput }
-        env { Invoke-HomeOrEnvironment 'env' $selector $selectorForOutput -ForcePath:$forcePath -OriginalArguments $Arguments }
+        home { Invoke-HomeOrEnvironment 'home' $selector }
+        env { Invoke-HomeOrEnvironment 'env' $selector -ForcePath:$forcePath -OriginalArguments $Arguments }
         exec { return Invoke-JdkCommand $selector $commandArgs }
     }
 }

@@ -8,8 +8,9 @@ system_directory=$(cygpath -u -S)
 native_cmd=$system_directory/cmd.exe
 [ -f "$native_cmd" ] || { echo "Native cmd.exe not found: $native_cmd" >&2; exit 1; }
 # Cygwin need not inherit System32 on PATH. The manager also needs cmd.exe
-# for junction creation; discover it without relying on environment-name case.
-export PATH="$PATH:$system_directory"
+# for junction creation. Keep the fixture runs off the caller's Java PATH.
+export PATH="/usr/bin:$system_directory"
+unset JAVA_HOME
 TEMP=$(mktemp -d "${TMPDIR:-/tmp}/jvm-native-default.XXXXXXXX")
 cleanup() {
     for link in default 21 25; do
@@ -72,10 +73,17 @@ printf 'java=21\ndistro=unused\n' > .jvmrc
 [ "$("$BASH_BIN" "$ROOT/jvm" x _ "$BASH_BIN" -c 'printf "%s" "$JAVA_HOME"')" = "$(cygpath -m "$base/jdks/21+1-test")" ]
 rm .jvmrc
 [ "$("$BASH_BIN" "$ROOT/jvm" h)" = "$base/jdks/default" ]
+physical=$base/jdks/25+1-test
+native_default=$(cygpath -w "$base/jdks/default")
+[ "$(JAVA_HOME="$native_default" "$BASH_BIN" "$ROOT/jvm" home home)" = "$physical" ]
+[ "$(PATH="$base/jdks/default/bin:$PATH" "$BASH_BIN" "$ROOT/jvm" home path)" = "$physical" ]
+JAVA_HOME="$native_default" PATH="$base/jdks/default/bin:$PATH" "$BASH_BIN" "$ROOT/jvm" list -h 25 > "$TEMP/list.out"
+[ "$(awk -F '\t' 'NR>1 {print $1}' "$TEMP/list.out")" = $'path\nhome\n25+1-test' ]
+[ "$(awk -F '\t' 'NR>1 {print $NF}' "$TEMP/list.out")" = "$physical"$'\n'"$physical"$'\n'"$physical" ]
 "$BASH_BIN" "$ROOT/jvm" uninstall 25
 [ "$XDG_DATA_HOME/jvm/jdks/default" -ef "$XDG_DATA_HOME/jvm/jdks/21+1-test" ]
 [ ! -L "$XDG_DATA_HOME/jvm/jdks/25" ]
 "$BASH_BIN" "$ROOT/jvm" uninstall 21
 [ ! -L "$XDG_DATA_HOME/jvm/jdks/default" ] && [ ! -e "$XDG_DATA_HOME/jvm/jdks/default" ]
 [ ! -L "$XDG_DATA_HOME/jvm/jdks/21" ]
-echo 'ok - native junction creation, replacement, executable traversal, home/env range conversion and uninstall fallback'
+echo 'ok - native junction creation, replacement, executable traversal, environment matching and uninstall fallback'

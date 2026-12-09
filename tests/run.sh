@@ -129,11 +129,14 @@ fixture() { TEST_FIXTURE=$ROOT/tests/fixtures/latest.tsv; export TEST_FIXTURE; }
 saved_path=$PATH; PATH=/nonexistent
 run 0 --help
 contains 'available, a [-t] [selector]'; contains 'distro-major (temurin-21)'
-contains 'list, l [selector]'
+contains 'list, l [-h] [selector]'
 contains 'default, d [<major>]'
 contains 'default, d set [<major>] <selector>'
 contains '21+, 21..26, temurin-21+'
-contains 'Ranges select the highest major, then its eligible default, then C ID order.'
+contains 'Managed ranges select the highest major, then its eligible default, then C ID order.'
+contains 'list/home/env/exec: path uses the active java on PATH; home uses JAVA_HOME.'
+contains 'list shows path, then home, then managed JDKs by descending major.'
+contains '-h  list: show physical paths in the JDK HOME column.'
 contains 'Install ranges reuse local matches first; remote majors/ranges use configured distro or Temurin.'
 contains 'finds and installs Java Development Kits'; contains 'even offline'
 lines=0; while IFS= read -r line; do lines=$((lines+1)); done < "$TEMP/out"
