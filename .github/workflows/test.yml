@@ -156,11 +156,20 @@ jobs:
           persist-credentials: false
           ref: ${{ inputs.revision || github.sha }}
       - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2
-        if: matrix.environment == 'MSYS2'
+        if: matrix.environment == 'MSYS2' || matrix.environment == 'Git Bash'
         with:
           msystem: MSYS
           update: true
-          install: curl tar gzip unzip diffutils coreutils gawk sed findutils openssl
+          install: ${{ matrix.environment == 'Git Bash' && 'unzip' || 'curl tar gzip unzip diffutils coreutils gawk sed findutils openssl' }}
+      - name: Stage Info-ZIP for Git Bash
+        if: matrix.environment == 'Git Bash'
+        shell: msys2 {0}
+        run: cp /usr/bin/unzip.exe "$RUNNER_TEMP/unzip.exe"
+      - name: Install and verify unzip in Git Bash
+        if: matrix.environment == 'Git Bash'
+        run: |
+          cp "$RUNNER_TEMP/unzip.exe" /usr/bin/unzip.exe
+          unzip -Z -1 tests/fixtures/archives/jdk.zip
       - uses: cygwin/cygwin-install-action@5a1b0cd107181fa6bb6bf3f90d500f4fb3132f18 # v7
         if: matrix.environment == 'Cygwin'
         with:
