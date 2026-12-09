@@ -4,8 +4,10 @@
 compatible JDK builds, downloads and verifies them, keeps them in user storage
 and lets you pick which one to use, either persistently or per command.
 
-`default set <selector>`, `home`, `env` and `exec` automatically install a JDK
-when no installed JDK matches the selector. Existing local matches work offline.
+`home`, `env` and `exec` can use JDKs from PATH, `JAVA_HOME` or the managed
+inventory offline. An ordinary selector automatically installs a JDK when it
+finds no local match. `default set <selector>` works with managed JDKs and
+installs one when needed.
 
 **The scripts are small, have no dependencies and are meant to be copied into
 your Java projects.** `jvm` (Bash), `jvm.ps1` (native Windows PowerShell 5.1)
@@ -116,6 +118,26 @@ So 24 will match, but so will 25 or 27.
 from the given distrubution.
 - **Distro-number+**, eg `temurin-24+`, as before but now for a JDK from the
 given distribution that has _at least_ that version.
+
+For `home`, `env` and `exec`, a matching JDK from PATH or `JAVA_HOME` wins
+over managed version matches, even when the managed JDK is newer. If both
+environment sources match, the higher Java major wins and PATH breaks a tie.
+An exact managed ID keeps its precedence. An external JDK can match an
+unqualified version using its `release` file. Distro and full-ID matches
+require a valid `.jvm-manifest`.
+
+Use the direct selectors `path` and `home` to choose a specific environment
+source. They only need usable Java and Javac launchers.
+
+```sh
+jvm list -h 21+
+jvm home path
+jvm exec home -- javac -version
+```
+
+`list` shows `path`, then `home`, then managed JDKs by descending Java
+major. Add `-h` to show the physical path for each row in the `JDK HOME`
+column, including when both aliases point to the same installation.
 
 Btw, in many cases you don't even need to specify a version; `jvm` also keeps
 "defaults" for each version and globally (see the `default` command), so it
@@ -260,7 +282,7 @@ jvm <command> [options] [selector]
 | `available`, `a [-t] [selector]` | Show compatible JDKs available to download |
 | `install`, `i [-d] [-v] [selector]` | Download, verify and install a JDK (`-d` selects the global default; `-v` selects its major default) |
 | `uninstall`, `u <selector>` | Remove an installed JDK |
-| `list`, `l [selector]` | Show installed JDKs, even offline |
+| `list`, `l [-h] [selector]` | Show environment and managed JDKs offline (`-h` includes their physical homes) |
 | `default [<major>]`, `d [<major>]` | Query the global or per-major default offline |
 | `default set [<major>] <selector>`, `d set [<major>] <selector>` | Set the global or per-major default, installing if needed |
 | `home`, `h [selector]` | Print the selected JDK home, installing if needed |
@@ -279,6 +301,7 @@ Run `jvm.cmd env temurin-21`, then copy and paste the printed lines into your
 CMD window. The PATH statement uses `%PATH%` to retain your current PATH.
 
 `home` and `env` use the same precedence when their selector is omitted.
+Configured selectors use the same environment matching as explicit selectors.
 `jvm default` queries the global default; `jvm default 21` queries Java 21.
 After `set`, one argument is a selector (`jvm default set 21` sets the global
 default using selector `21`); two arguments are a scope major and selector

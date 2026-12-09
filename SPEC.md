@@ -13,7 +13,7 @@ the `jvm.cmd` launcher, and the standalone tool installers.
 jvm --help
 jvm --version
 jvm available [-t] [selector]
-jvm list [selector]
+jvm list [-h] [selector]
 jvm install [-d] [-v] [selector]
 jvm uninstall <selector>
 jvm default
@@ -35,7 +35,7 @@ Help renders the fallback major from the script's default-version constant.
 
 For commands other than `exec` and `default`, flags may precede or follow the
 selector.
-`-t` is accepted only by `available`,
+`-t` is accepted only by `available`, `-h` only by `list`,
 `-d` and `-v` only by `install`, and `-f` only by `env`.
 Repeated or unsupported flags, empty selectors, excess arguments and
 invalid selector syntax exit 2 before any side effect.
@@ -63,15 +63,17 @@ invalid selector syntax exit 2 before any side effect.
 - No match reports `No JDK found matching: <selector>`.
 - Multiple matches for `install`, `uninstall`, `default`, `home`, `env` or
   `exec` print `Multiple JDKs match, try again using one of the following
-  IDs:` plus the `list` table (one row per ID) on stderr and exit 1.
+  IDs:` plus a table with one row per ID on stderr and exit 1.
 
 ### Listings
 
 Columns are `ID`, `DISTRIBUTION`, `VERSION` (upstream `java_version`) and `JVM`;
 IDs are never truncated. Local listings and ambiguity tables add `DEFAULT`
-showing `global`, a major such as `21`, or `global,21`. `available -t` appends a
-final `TYPE` column: `ea` for early access, followed by the bracket-stripped
-`features` values (`ea,feat,feat2`); a GA row with no features is empty.
+showing `global`, a major such as `21`, or `global,21` on managed rows.
+`list -h` adds a trailing `JDK HOME` column containing each row's physical path.
+`available -t` appends a final `TYPE` column with `ea` for early access and the
+bracket-stripped `features` values (`ea,feat,feat2`). A GA row with no features
+has an empty `TYPE` cell.
 Columns are tab-aligned to 8-column stops, sized to the widest value and capped
 at four stops; longer values stay untruncated with one separating tab.
 
@@ -81,14 +83,20 @@ at four stops; longer values stay untruncated with one separating tab.
   implementations (GA and EA), in upstream order, each ID once. It accepts no
   selector, a major, a distro or a distro-major. An empty result for a valid
   selector exits 1.
-- `list [selector]` lists the local directory inventory offline; a selector
-  filters it, returning every match without ambiguity errors. With no
-  installations it prints `No JDKs are installed. Use 'install' to install one`
-  and exits 0. A selector that matches nothing in a nonempty inventory exits 1.
+- `list [-h] [selector]` lists usable environment JDKs and the managed directory
+  inventory offline, returning every match without ambiguity errors. Matching
+  `path` and `home` rows appear first in that order, including when both
+  resolve to the same physical home or to a managed installation.
+  Managed rows follow in descending numeric Java-major order, with newer
+  versions first within a major and unknown versions last. When all sources
+  are empty, it prints `No JDKs are installed. Use 'install' to install one`
+  and exits 0 for ordinary selectors. A selector that matches nothing in a
+  nonempty inventory exits 1. A direct alias lists only that source and fails
+  if it is absent or unusable, even with an empty inventory.
 - `install [-d] [-v] [selector]` first resolves range selectors against installed
-  JDKs, reporting `Already installed <ID>` when a match exists, using the same
-  local selection rules as `home`, `env` and `exec`. Only a genuine local miss
-  resolves a remote artifact for a range. Other selectors resolve one remote
+  JDKs, reporting `Already installed <ID>` when a managed match exists.
+  Only a genuine local miss resolves a remote artifact for a range.
+  Other selectors resolve one remote
   artifact and install it, except for exact local IDs. It is
   idempotent (an existing complete installation reports `Already installed`
   without downloading). A first install initializes a missing default and
@@ -132,19 +140,21 @@ whole leading decimal number of `version` is not the Java major taken from
 `8-1.8.0_482-b08-temurin`). `jvm_impl`, OS, architecture and features never
 enter the ID. The ID is the installation directory name under `jdks/`.
 
-All Java-major operations derive the major from `java_version`, accepting modern
-(`8.0.482+8`) and legacy (`1.8.0_482-b08`) forms; `version` is only the
-vendor-version part of the ID. Version strings are never compared or ranked.
+The index and managed manifests supply the Java major through `java_version`,
+which accepts modern (`8.0.482+8`) and legacy (`1.8.0_482-b08`) forms.
+`version` supplies the vendor-version part of the ID. Patch and build versions
+in `java_version` affect display order only. JDK selection compares Java majors.
 
 ### Selector forms
 
 | Form | Meaning |
 | --- | --- |
-| full ID | Exact match; takes precedence over every other interpretation. |
+| full ID | Exact match. An exact managed directory takes precedence in selection. |
 | `21` | Positive major, no leading zeros. |
 | `temurin-21` | Distro plus major; the major is split at the final hyphen, so `graalvm-community-21` works. |
 | `21+`, `temurin-21+` | Major 21 or higher. |
 | `21..25`, `temurin-21..25` | Inclusive major range. |
+| `path`, `home` | Direct environment selectors for `list`, `home`, `env`, and `exec`. |
 
 Distro tokens are lowercase letters, digits and hyphens starting with a letter.
 Bare distro names are not accepted as selectors, except `list` and `available`
@@ -155,7 +165,7 @@ reversed or malformed bounds exit 2. Ranges are accepted everywhere except
 
 ### Local directory inventory
 
-The inventory is the ordinary directories directly beneath `jdks/`, including
+The managed inventory is the ordinary directories directly beneath `jdks/`, including
 hidden and manually named ones. It excludes `default`, numeric names (reserved
 for references), files, directory links and unsafe names. A name is a single
 component of at most 180 characters, not `.`/`..`, not starting with `-`, and
@@ -171,24 +181,58 @@ free of path separators, tabs, CR and LF. Names may contain spaces.
 Launchers are executable `bin/java` and `bin/javac` on Unix; on Windows they
 may have no suffix or `.exe`, `.bat` or `.cmd`. Diagnostic rows appear only for
 `list <ID>`/`uninstall <ID>` and for unfiltered `list`; major, distro and
-distro-major filters skip them. Layout is checked, not execution.
+distro-major filters skip them. Layout checks inspect files without executing
+launchers.
+
+### Environment JDKs
+
+- `path` identifies the JDK behind the first external `java` found on PATH.
+  The launcher and directory links are resolved to a physical JDK home. A
+  JRE or shim that cannot be resolved to a usable JDK masks later PATH entries.
+- `home` identifies the physical JDK home reached through `JAVA_HOME`.
+  Both sources require usable `bin/java` and `bin/javac` launchers, checked
+  without running them. Windows directory junctions are resolved as links.
+  Bash accepts POSIX and native Windows paths for `JAVA_HOME` on Windows.
+  On macOS, `JAVA_HOME` can also point to a JDK bundle containing `Contents/Home`.
+  The macOS system launchers in `/usr/bin` do not identify a JDK home.
+- A valid `.jvm-manifest` supplies the full ID, distribution, Java version and
+  JVM implementation. An external JDK can retain its manifest after being
+  renamed. Manifests in the managed inventory still require a matching
+  directory name. If the manifest is missing or invalid, `JAVA_VERSION` in
+  the JDK's `release` file supplies the version for unqualified major and
+  range filters, including legacy versions such as `1.8.0_482-b08`. Distro
+  and full-ID filters require a valid manifest.
+- A direct alias needs only usable launchers. It takes precedence over a
+  managed directory of the same name and reports a source-specific error if
+  unavailable. Unfiltered `list` includes both rows when a name collides.
+  A usable alias with unknown metadata has blank metadata cells and appears
+  in unfiltered and direct-alias listings.
 
 ### Installed selection (`default set`, `home`, `env`, `exec`)
 
 With an explicit selector:
 
 1. Validate syntax; detect the host; resolve storage. No inventory scan yet.
-2. A positive major first checks `jdks/<major>`. A valid reference (managed link
-   to a usable installation of that major) selects its target without scanning.
-   An existing invalid reference fails and never triggers installation. An
-   absent reference continues.
+2. For `home`, `env` and `exec`, a direct alias resolves its environment source
+   and ends the search. For a positive major, check `jdks/<major>`. An invalid
+   reference fails even if the environment contains a matching JDK. A valid
+   reference is the preferred managed match.
 3. An exact directory name `jdks/<ID>` with usable launchers is selected without
    needing a manifest. An invalid layout fails.
-4. Otherwise scan the inventory. Exact IDs match first; otherwise only
+4. For `home`, `env` and `exec`, choose the qualifying environment JDK with the
+   highest matching major, with PATH winning a tie. A qualifying environment
+   match wins even if a managed match has a higher major. It leaves storage,
+   defaults and the cache untouched, and makes no transfers.
+5. Use the preferred managed reference if available. Otherwise scan the
+   managed inventory. Exact IDs match first; otherwise only
    directories with a valid manifest and usable launchers participate. A major
    matches every distro; a distro-major matches that distro and major.
-5. One match selects it, several are ambiguous (exit 1), and no matches trigger
-   installation. Neither the global default nor a distro preference breaks ties.
+6. For ordinary selectors, one managed match selects it, several are ambiguous
+   (exit 1), and a genuine miss triggers installation. Ranges follow the
+   rules below. The global default and configured distro do not break ties.
+
+`install`, `uninstall` and `default` operate on managed JDKs. `available`
+uses the index.
 
 Selection is offline-first: resolve locally, and only a genuine no-match installs,
 using the installation rules (bare major means the configured distro, default
@@ -198,16 +242,16 @@ a usable local match exists.
 
 `default` and `default N` read their reference. With an omitted selector
 (`_` for `exec`) and no configured selector, `home`/`env` use the stable
-`jdks/default` path and `exec` uses its target's physical home. With neither configuration nor a default,
-`home`/`env`/`exec` resolve major 25 using the same local-first rules, installing
-it if needed.
+`jdks/default` path and `exec` uses its target's physical home. With neither
+configuration nor a default, these commands resolve major 25 using the same
+environment-first rules, installing it if needed.
 A dangling or unusable default reports `jvm: default JDK is missing or unusable`
 and is never repaired automatically. `default` queries never install.
 
 ### Ranges
 
-For commands selecting one JDK, resolution keeps only matches at the highest
-matching major and never fails merely because several remain. Locally, that
+Within the selected source (environment, managed inventory or index), ranges
+keep only matches at the highest matching major. In the managed inventory, that
 major's default is used if it selects an eligible candidate; otherwise the
 smallest full ID in C-locale order. Missing, dangling or mismatched references
 fall back silently without repair. Remotely, the explicit or configured
@@ -247,17 +291,17 @@ once the project file supplies the needed key.
   (then `temurin`). It does not filter local selection. A distro inside a
   configured `java` is retained.
 - `install` without selector: `java`, then major 25.
-- `home`/`env` without selector, or `exec` with `_`: configured `java`, then
-  the global default, then major 25 when both are absent. A configured selector
-  that fails does not fall through.
+- `home`/`env` without selector, or `exec` with `_`: configured `java`
+  (including `path` or `home`), then the global default, then major 25 when both
+  are absent. A configured selector that fails does not fall through.
 - `available`, `list`, `default` and `uninstall` ignore configuration.
 
 ## `home`, `env` and `exec`
 
-`home` prints one absolute path: the stable `jdks/<major>` link for a major
-selector backed by a valid reference, the stable `jdks/default` path when there
-is no selector, and the physical installation home otherwise (full ID,
-distro-major, ranges, or a major without reference). Bash prints POSIX paths
+`home` prints the absolute physical JDK home for environment matches. For
+managed matches it prints the stable `jdks/<major>` link when a major selector
+uses that reference, the stable `jdks/default` path when selection uses the
+global default, and the physical JDK home otherwise. Bash prints POSIX paths
 (no `cygpath` conversion).
 
 `env` prints a usage comment, then:
@@ -310,10 +354,11 @@ explicitly, without parent-process shell detection. Running `jvm.cmd` from
 PowerShell also requests CMD output; use `jvm.ps1` for PowerShell assignments.
 Pasted statements follow normal CMD percent-variable and delayed-expansion rules.
 
-`exec` runs `<command>` with `JAVA_HOME` set and the selected JDK's `bin` first
-on `PATH` (always prepended). It uses the physical home, never a mutable link,
-and does not change the parent shell. Automatic installation initializes missing
-defaults using the normal installation rules. The selector is required. A literal
+`exec` runs `<command>` with `JAVA_HOME` set, the selected JDK's `bin` first
+on `PATH` (always prepended), and `GRAALVM_HOME` set for a GraalVM manifest.
+It uses the physical home and leaves the parent shell's environment untouched.
+Automatic installation initializes missing defaults using the normal
+installation rules. The selector is required. A literal
 `_` in that position resolves as an omitted selector: project `java`, then user
 `java`, then the global default, then major 25. Configuration errors and failed
 configured selection do not fall through; an unusable default is an error.
@@ -331,7 +376,8 @@ commands exit 2 before host detection, storage, networking or installation, with
 selectors retain their existing validation and bypass configured Java selection.
 `exec --help` and `x --help` retain the command-only help exception.
 
-Examples: `jvm x 21 java -version`, `jvm x 21 -- java -version`,
+Examples: `jvm home path`, `jvm list home`, `jvm exec home -- javac -version`,
+`jvm x 21 java -version`, `jvm x 21 -- java -version`,
 `jvm x temurin-21 javac Example.java`, `jvm x 21+ java Example.java`,
 `jvm x _ java -version`, and `jvm x _ -- java -version`.
 
@@ -611,8 +657,10 @@ Last-Modified and last-check metadata.
   missing ones give an actionable error. Required capabilities per command:
   `curl` or `wget`; `tar` with gzip for `.tar.gz`; `unzip` for `.zip`; a SHA-256
   tool; `cygpath` on Windows. `--help` and local commands need no network or
-  archive tools when a usable local match exists. No runtime dependencies are
-  installed automatically; no installers or vendor-provided commands are run; no telemetry; user-owned locations only.
+  archive tools when a usable local match exists. Bash uses `readlink` to
+  follow launcher symlinks. The manager uses user-owned locations and sends no
+  telemetry. Runtime dependencies are never installed automatically. Automatic
+  JDK installation uses archives and never runs vendor installers.
 - **PowerShell `jvm.ps1`**: a separate Windows-only entry point for Windows
   PowerShell 5.1 using built-in .NET only (no Bash, PowerShell Core features or
   packages). It follows the same selectors, configuration, storage layout, cache

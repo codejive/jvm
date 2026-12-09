@@ -86,36 +86,38 @@ Commands:
   available, a [-t] [selector]        Show compatible JDKs available to download.
   install, i [-d] [-v] [selector]     Download, verify and install a JDK in user storage.
   uninstall, u <selector>             Remove an installed JDK from user storage.
-  list, l [selector]                  Show JDK folders and manifest status, even offline.
+  list, l [-h] [selector]             Show environment and managed JDKs, even offline.
   default, d [<major>]                Query the global or Java-major default.
   default, d set [<major>] <selector> Set a persistent JDK default.
-  home, h [selector]                  Print an installed JDK home or the stable default path.
+  home, h [selector]                  Print the selected JDK home or a stable managed reference.
   env, e [-f] [selector]              Print Bash exports, including GRAALVM_HOME for GraalVM.
   exec, x <selector> [--] <command> [args...]  Run with a selected JDK or default.
   --help                              Show this help.
   --version                           Show the jvm version.
 
-default set/home/env/exec install automatically when no installed JDK matches.
-default queries are offline. After set: one argument is a selector; two are scope and selector.
-A scope major is a positive integer without leading zeros.
-exec requires a selector; _ uses project java, user java, default, then fallback.
-The _ placeholder is exclusive to exec/x and is not a configuration value.
-One optional -- immediately after the exec selector is skipped.
-The command and all later arguments are forwarded unchanged.
+default set installs a managed JDK when needed. Queries are offline.
+home/env/exec install on an ordinary selector with no local match.
+default set takes a selector or a positive major followed by a selector.
+exec _ uses project java, user java, default, then fallback.
+exec skips one optional -- after the selector and forwards all remaining arguments.
 
 Selectors:
   available/list: major (21), distro (temurin), or distro-major (temurin-21).
   install/uninstall/default/home/env/exec: full ID, major, or distro-major.
+  list/home/env/exec: path uses the active java on PATH; home uses JAVA_HOME.
+  home/env/exec prefer matching environment JDKs by major, with PATH winning ties.
+  Exact managed IDs keep precedence. Distro and full-ID matches need a manifest
+  for environment JDKs; a release file can supply unqualified Java versions.
+  list shows path, then home, then managed JDKs by descending major.
   Ranges (except uninstall): 21+, 21..26, temurin-21+; listings show all matches.
-  Ranges select the highest major, then its eligible default, then C ID order.
+  Managed ranges select the highest major, then its eligible default, then C ID order.
   Install ranges reuse local matches first; remote majors/ranges use configured distro or Temurin.
   Majors use java_version; IDs use version, with a Java-major prefix if needed.
-  Bare local majors use an existing per-version default, otherwise match installed JDKs.
-  Existing folder names are exact local IDs; ordinary ambiguity needs an exact ID.
-  Invalid JDKs or manifests show only ID/status and are skipped by short selectors.
+  A valid per-version default is the preferred managed match for a bare major.
 
 Options:
   -t  available: show release type/features in a final TYPE column.
+  -h  list: show physical paths in the JDK HOME column.
   -d  install: make the installed JDK the persistent default.
   -v  install: make the installed JDK the default for its Java major.
       Combine -d and -v to select both defaults (major first, then global).
@@ -132,11 +134,11 @@ EOF
   Configuration does not affect default, available, list, uninstall or help.
 
 Examples:
-  jvm install
   jvm i -d temurin-21
-  jvm uninstall temurin-21
   jvm default set 21 temurin-21
-  jvm home 21
+  jvm list -h 21+
+  jvm home path
+  jvm exec home -- javac -version
   eval "$(jvm env temurin-21)"
   jvm x _ java -version
 
@@ -322,6 +324,8 @@ metadata() {
 
 is_major() { [[ $1 =~ ^[1-9][0-9]*$ ]]; }
 
+environment_alias() { [ "$1" = path ] || [ "$1" = home ]; }
+
 # The one place that interprets selector syntax. Sets SEL_KIND to one of
 # empty, major, distro, distro-major, range, id (a full installation ID) or
 # invalid, plus SEL_DISTRO, SEL_MAJOR, SEL_MIN and SEL_MAX where they apply.
@@ -493,7 +497,8 @@ read_config() {
             java)
                 classify_selector "$value"
                 [ -z "$java_seen" ] && [ -n "$value" ] &&
-                    case "$SEL_KIND" in id|major|distro-major|range) true ;; *) false ;; esac &&
+                    { case "$SEL_KIND" in id|major|distro-major|range) true ;;
+                      *) case "$command" in home|env|exec) environment_alias "$value" ;; *) false ;; esac ;; esac; } &&
                     [ "${#value}" -le 180 ] || {
                         error "duplicate or invalid java setting: $file"; return 1;
                     }
@@ -590,23 +595,31 @@ release_platform() {
 }
 
 # Never source a manifest or vendor release file. Ignore appended TSV columns.
-# Prints the internal row of every valid manifest among the given files; a
-# manifest belongs to the installation directory that contains it.
+# Managed manifests must match their directory name; external ones carry their own ID.
 manifest_rows() {
-    awk -F '\t' -v OFS='\t' -v os="$OS" -v arch="$ARCH" "$AWK_LIB"'
+    local kind=$1
+    shift
+    awk -F '\t' -v OFS='\t' -v os="$OS" -v arch="$ARCH" -v kind="$kind" "$AWK_LIB"'
         function finish() {if (file!="" && lines==3 && valid && !bad) print result}
         FNR==1 {
             finish(); file=FILENAME; lines=0; valid=0; bad=0; result=""
             n=split(FILENAME,parts,"/"); id=parts[n-1]
+            sub(/\r$/, "")
             if ($0!="jvm-manifest-v1") bad=1
         }
         {lines=FNR}
         FNR==2 {
             sub(/\r$/, "")
-            if (NF<15 || !eligible() || make_id($9,$7,to_major($8))!=id) next
+            if (NF<15 || !eligible()) next
+            major=to_major($8); derived=make_id($9,$7,major)
+            if (kind=="external") {
+                if (major !~ /^[1-9][0-9]*$/ || $8 !~ /^[0-9][a-zA-Z0-9._+-]*$/ || length(derived)>180 ||
+                    derived !~ /^[0-9][a-zA-Z0-9._+-]*-[a-z][a-z0-9-]*$/ || derived ~ /\.\./ ||
+                    $7 !~ /^[a-z][a-z0-9-]*$/) next
+            } else if (derived!=id) next
             sha=tolower($14)
             if (length(sha)!=64 || sha ~ /[^0-9a-f]/) next
-            valid=1; result=id OFS $7 OFS $9 OFS $5 OFS $2 OFS $3 OFS "." OFS $11 OFS sha OFS $10 OFS $13 OFS $8
+            valid=1; result=derived OFS $7 OFS $9 OFS $5 OFS $2 OFS $3 OFS "." OFS $11 OFS sha OFS $10 OFS $13 OFS $8
         }
         END {finish()}' "$@"
 }
@@ -620,7 +633,7 @@ manifest_row() {
     [ -d "$directory" ] && [ ! -L "$directory" ] && [ -f "$directory/.jvm-manifest" ] || return 1
     if [ -n "${MANIFEST_PREFETCHED:-}" ]; then rows=$MANIFEST_ROWS
     else
-        rows=$(manifest_rows "$directory/.jvm-manifest"); status=$?
+        rows=$(manifest_rows managed "$directory/.jvm-manifest"); status=$?
         [ "$status" -le 1 ] || { error 'cannot read installed manifest'; return 5; }
     fi
     rows=$'\n'$rows
@@ -659,6 +672,104 @@ usable_local_row() {
     jdk_layout "$1" || { ROW=; return 1; }
 }
 
+# Inspect launchers without running them. cd -P resolves intermediate links
+# (including Windows junctions); readlink handles a link at the launcher itself.
+physical_jdk_directory() (
+    local directory=$1
+    case "$directory" in
+        [a-zA-Z]:[\\/]*|\\\\*)
+            [ "$OS" = windows ] && directory=$(cygpath -u "$directory" 2>/dev/null) || return 1 ;;
+    esac
+    [ -n "$directory" ] && CDPATH= cd -P -- "$directory" 2>/dev/null || return 1
+    case "$PWD" in *[$'\t\r\n']*) return 1 ;; esac
+    printf '%s\n' "$PWD"
+)
+
+path_jdk_home() {
+    local launcher directory target links=0
+    launcher=$(type -P java) || return 1
+    case "$launcher" in /*) ;; *) launcher=$PWD/$launcher ;; esac
+    while :; do
+        directory=$(physical_jdk_directory "${launcher%/*}/") || return 1
+        launcher=${directory%/}/${launcher##*/}
+        # Windows Bash can report java.exe without its suffix.
+        if [ "$OS" = windows ] && [ ! -L "$launcher" ] && [ -L "$launcher.exe" ]; then
+            launcher=$launcher.exe
+        fi
+        [ -L "$launcher" ] || break
+        [ "$links" -lt 40 ] || return 1
+        links=$((links + 1))
+        target=$(readlink "$launcher" 2>/dev/null) || return 1
+        case "$target" in
+            /*) launcher=$target ;;
+            [a-zA-Z]:[\\/]*|\\\\*) launcher=$(cygpath -u "$target" 2>/dev/null) || return 1 ;;
+            *) launcher=$directory/$target ;;
+        esac
+    done
+    [ -f "$launcher" ] || return 1
+    case "$OS:${directory##*/}" in *:bin|windows:[bB][iI][nN]) ;; *) return 1 ;; esac
+    printf '%s\n' "${directory%/*}"
+}
+
+release_java_version() {
+    local line value= version= file=$1/release
+    [ -f "$file" ] && [ -r "$file" ] || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in JAVA_VERSION=*) ;; *) continue ;; esac
+        [ -z "$version" ] || return 1
+        value=${line%$'\r'}
+        value=${value#JAVA_VERSION=}
+        case "$value" in \"*\") value=${value#\"}; value=${value%\"} ;; esac
+        [[ $value =~ ^[0-9][a-zA-Z0-9._+-]*$ ]] &&
+            version_major "$value" && is_major "$REPLY" || return 1
+        version=$value
+    done < "$file"
+    [ -n "$version" ] && printf '%s\n' "$version"
+}
+
+# Internal metadata keeps the manifest ID for matching. Append the physical
+# home and source alias for selection and display.
+environment_rows() {
+    local alias home path_home= path_row= row version
+    for alias in path home; do
+        [ -z "${1:-}" ] || [ "$1" = "$alias" ] || continue
+        if [ "$alias" = path ]; then home=$(path_jdk_home) || continue
+        else
+            home=$(physical_jdk_directory "${JAVA_HOME:-}") || continue
+            if [ "$OS" = macosx ] && ! jdk_layout "$home"; then
+                home=$(physical_jdk_directory "$home/Contents/Home") || continue
+            fi
+        fi
+        # macOS installs discovery launchers for both java and javac in /usr/bin.
+        [ "$OS:$home" != macosx:/usr ] || continue
+        if [ -n "$path_home" ] && [ "$path_home" -ef "$home" ]; then
+            row=$path_row
+        else
+            jdk_layout "$home" || continue
+            row=
+            if [ -f "$home/.jvm-manifest" ]; then
+                if [ "${home%/*}" -ef "$JDKS" ]; then
+                    manifest_row "$home" 2>/dev/null && row=$ROW
+                else
+                    row=$(manifest_rows external "$home/.jvm-manifest" 2>/dev/null) || row=
+                fi
+            fi
+            if [ -z "$row" ]; then
+                version=$(release_java_version "$home") || version=
+                row=$'\t\t\t\t\t\t.\t\t\t\t\t'$version
+            fi
+            if [ "$alias" = path ]; then path_home=$home; path_row=$row; fi
+        fi
+        printf '%s\t%s\t%s\n' "$row" "$home" "$alias"
+    done
+}
+
+environment_alias_error() {
+    if [ "$1" = path ]; then error 'no usable JDK for java on PATH'
+    else error 'no usable JDK at JAVA_HOME'; fi
+    return 1
+}
+
 local_rows() {
     local directory id status parent=$DATA
     local -a files
@@ -685,7 +796,7 @@ local_rows() {
             [ -f "$directory/.jvm-manifest" ]; then files[${#files[@]}]=$directory/.jvm-manifest; fi
     done
     if [ "${#files[@]}" -gt 0 ]; then
-        MANIFEST_ROWS=$(manifest_rows "${files[@]}"); status=$?
+        MANIFEST_ROWS=$(manifest_rows managed "${files[@]}"); status=$?
         [ "$status" -le 1 ] || { error 'cannot read installed manifest'; return 1; }
     fi
     MANIFEST_PREFETCHED=1
@@ -825,7 +936,9 @@ report_default() {
 
 # Resolve a major reference before enumerating installations. Existing invalid
 # references are errors, not permission to select another JDK or install one.
-resolve_installed() {
+# The managed reference and exact directory checks run before any search.
+# Status 4 means there is no such reference or directory.
+preferred_managed_row() {
     local selector=$1 row status
     if is_major "$selector" &&
         { [ -e "$JDKS/$selector" ] || [ -L "$JDKS/$selector" ]; }; then
@@ -845,6 +958,13 @@ resolve_installed() {
             error "JDK has no usable java/javac launchers: $selector"; return 1
         fi
     fi
+    return 4
+}
+
+resolve_installed() {
+    local selector=$1 row status
+    preferred_managed_row "$selector"; status=$?
+    [ "$status" -eq 4 ] || return "$status"
     row=$(local_rows) || return 1
     classify_selector "$selector"
     if [ "$SEL_KIND" = range ]; then
@@ -902,21 +1022,56 @@ default_jdk() {
     report_default "$id" "$name"
 }
 
-# Resolve offline without changing defaults or touching cache/storage directories.
-# Keep global and selected per-major references unless physical output is requested.
+select_environment_row() {
+    local selector=$1 rows status
+    if environment_alias "$selector"; then
+        rows=$(environment_rows "$selector")
+        [ -n "$rows" ] || { environment_alias_error "$selector"; return 1; }
+        printf '%s\n' "$rows"
+        return 0
+    fi
+    rows=$(environment_rows)
+    [ -n "$rows" ] || return 4
+    rows=$(printf '%s\n' "$rows" | select_rows "$selector" '' 'all probe'); status=$?
+    [ "$status" -eq 0 ] || return "$status"
+    # PATH is already first, so a same-major tie keeps it.
+    printf '%s\n' "$rows" | awk -F '\t' "$AWK_LIB"'
+        {major=to_major($12); if (NR==1 || compare(major,highest)>0) {highest=major; best=$0}}
+        END {print best}'
+}
+
+# Keep stable references when managed selection wins and physical output is
+# unnecessary. Environment results already carry their physical home.
 resolve_home() {
-    local selector=$1 original=${2:-$1} rows id
+    local selector=$1 physical=${2:-} rows= id environment status
     init_host || return 1
+    RESOLVED_HOME=
     if [ -n "$selector" ]; then
-        rows=$(resolve_installed "$selector") || return $?
-        id=${rows%%$'\t'*}
-        if [ "${3:-}" != physical ] && is_major "$original" && [ -L "$JDKS/$original" ] &&
-            [ "$JDKS/$original" -ef "$JDKS/$id" ]; then
-            jdks_real || { error 'cannot resolve default path'; return 1; }
-            RESOLVED_HOME=$JDKS_REAL/$original
-        else
+        if ! environment_alias "$selector"; then
+            rows=$(preferred_managed_row "$selector"); status=$?
+            [ "$status" -eq 0 ] || [ "$status" -eq 4 ] || return "$status"
+        fi
+        if [ -z "$rows" ] || is_major "$selector"; then
+            environment=$(select_environment_row "$selector"); status=$?
+            case "$status" in
+                0) rows=$environment; row_field 13 "$rows"; RESOLVED_HOME=$REPLY ;;
+                4) ;;
+                *) return "$status" ;;
+            esac
+        fi
+        if [ -z "$RESOLVED_HOME" ]; then
+            if [ -z "$rows" ]; then
+                ensure_installed "$selector" '' config || return $?
+                usable_local_row "$JDKS/$INSTALLED_ID" || {
+                    error "JDK has no usable java/javac launchers: $INSTALLED_ID"; return 1;
+                }
+                rows=$ROW
+            fi
             jdks_real || { error 'cannot resolve JDK home'; return 1; }
+            id=${rows%%$'\t'*}
             RESOLVED_HOME=$JDKS_REAL/$id
+            if [ "$physical" != physical ] && is_major "$selector" && [ -L "$JDKS/$selector" ] &&
+                [ "$JDKS/$selector" -ef "$JDKS/$id" ]; then RESOLVED_HOME=$JDKS_REAL/$selector; fi
         fi
     else
         if [ ! -e "$JDKS/default" ] && [ ! -L "$JDKS/default" ]; then
@@ -927,7 +1082,7 @@ resolve_home() {
             [ "$JDKS/default" -ef "$JDKS/$CURRENT" ] && jdk_layout "$JDKS/default" || {
                 error 'default JDK is missing or unusable'; return 1;
             }
-        if [ "${3:-}" = physical ]; then
+        if [ "$physical" = physical ]; then
             jdks_real || { error 'cannot resolve JDK home'; return 1; }
             RESOLVED_HOME=$JDKS_REAL/$CURRENT
         else
@@ -963,7 +1118,7 @@ jdk_environment() {
 
 home_environment() {
     local command=$1 selector=$2 quoted_java quoted_bin usage script_path argument
-    resolve_home "$selector" "${3:-$selector}" || return $?
+    resolve_home "$selector" || return $?
     if [ "$command" = home ]; then printf '%s\n' "$RESOLVED_HOME"; return 0; fi
     jdk_environment || return 1
     shell_quote "$ENV_JAVA_HOME"; quoted_java=$REPLY
@@ -988,7 +1143,7 @@ home_environment() {
 run_jdk() {
     local selector=$1
     shift
-    resolve_home "$selector" "$selector" physical && jdk_environment || return $?
+    resolve_home "$selector" physical && jdk_environment || return $?
     # Successful exec bypasses EXIT traps. Remove installation temporaries now,
     # then restore the caller's umask before replacing this process.
     if [ -n "$STAGE" ]; then
@@ -1004,6 +1159,7 @@ run_jdk() {
     trap - EXIT HUP INT TERM
     umask "$execution_umask"
     export JAVA_HOME=$ENV_JAVA_HOME
+    if [ "$RESOLVED_IMPL" = graalvm ]; then export GRAALVM_HOME=$ENV_JAVA_HOME; fi
     export PATH="$ENV_PATH_HOME/bin${PATH+:$PATH}"
     exec -- "$@"
 }
@@ -1108,15 +1264,31 @@ select_rows() {
 }
 
 list_installed() {
-    local selector=${1:-} rows row id version major majors= seen=' '
+    local selector=${1:-} rows environment row status major majors= seen=' ' root=
     init_host || return 1
+    if environment_alias "$selector"; then
+        environment=$(environment_rows "$selector")
+        [ -n "$environment" ] || { environment_alias_error "$selector"; return 1; }
+        printf '%s\n' "$environment" | format_rows list "$show_home"
+        return $?
+    fi
     { local_id "$selector" && [ -d "$JDKS/$selector" ] && [ ! -L "$JDKS/$selector" ]; } ||
         safe_id "$selector" || parse_selector "$selector" || return $?
     rows=$(local_rows) || return 1
-    default_current 2>/dev/null || CURRENT=
-    if [ -z "$rows" ]; then
+    environment=$(environment_rows)
+    if [ -z "$rows$environment" ]; then
         printf '%s\n' "No JDKs are installed. Use 'install' to install one"
         return 0
+    fi
+    if [ -n "$selector" ]; then
+        rows=$(printf '%s\n' "$rows" | select_rows "$selector" '' 'all probe'); status=$?
+        [ "$status" -eq 0 ] || [ "$status" -eq 4 ] || return "$status"
+        environment=$(printf '%s\n' "$environment" | select_rows "$selector" '' 'all probe'); status=$?
+        [ "$status" -eq 0 ] || [ "$status" -eq 4 ] || return "$status"
+        if [ -z "$rows$environment" ]; then
+            printf 'No JDK found matching: %s\n' "$selector" >&2
+            return 1
+        fi
     fi
     while IFS= read -r row; do
         row_field 12 "$row"
@@ -1131,27 +1303,68 @@ list_installed() {
     done <<< "$rows"
     default_current 2>/dev/null || CURRENT=
     MAJOR_DEFAULTS=$majors
-    rows=$(printf '%s\n' "$rows" | select_rows "$selector" '' all) || return $?
-    printf '%s\n' "$rows" | format_rows
+    if [ -n "$rows" ]; then
+        if [ -n "$show_home" ]; then
+            jdks_real || { error 'cannot resolve installed inventory path'; return 1; }
+            root=$JDKS_REAL
+        fi
+        rows=$(printf '%s\n' "$rows" | sort_managed_list "$root") || return 1
+    fi
+    printf '%s\n%s\n' "$environment" "$rows" | format_rows list "$show_home"
+}
+
+# Display order only. Compare decimal version components, ignoring the legacy
+# 1. prefix, and leave the inventory order intact for ties.
+sort_managed_list() {
+    JVM_LIST_ROOT=$1 awk -F '\t' -v OFS='\t' "$AWK_LIB"'
+        BEGIN {root=ENVIRON["JVM_LIST_ROOT"]}
+        function version_cmp(a,b,   av,bv,an,bn,i,c) {
+            sub(/^1\./,"",a); sub(/^1\./,"",b)
+            an=split(a,av,/[^0-9]+/); bn=split(b,bv,/[^0-9]+/)
+            for (i=1;i<=an || i<=bn;i++) {
+                c=compare(av[i]!="" ? av[i] : "0", bv[i]!="" ? bv[i] : "0")
+                if (c) return c
+            }
+            return 0
+        }
+        {
+            rows[NR]=$0; version[NR]=$12
+            if (root!="") rows[NR]=rows[NR] OFS root "/" $1
+            j=NR
+            while (j>1 && version_cmp($12,version[order[j-1]])>0) {
+                order[j]=order[j-1]; j--
+            }
+            order[j]=NR
+        }
+        END {for (i=1;i<=NR;i++) print rows[order[i]]}'
 }
 
 format_rows() {
-    awk -F '\t' -v current="${CURRENT:-}" -v majors="${MAJOR_DEFAULTS:-}" "$AWK_LIB"'
-        function add(a,b,c,d,status,   i,mark) {
+    awk -F '\t' -v current="${CURRENT:-}" -v majors="${MAJOR_DEFAULTS:-}" \
+        -v listing="${1:-}" -v show_home="${2:-}" "$AWK_LIB"'
+        function add(a,b,c,d,status,home,alias,   i,mark) {
+            if (alias!="") a=alias
             n++; cell_set(n,1,a); cell_set(n,2,b); cell_set(n,3,c); cell_set(n,4,d)
-            if (status!="" && status!=".") problem[n]=status
-            mark=(n==1 ? "DEFAULT" : (a==current ? "global" : ""))
-            if (n>1) for (i=1;i<=major_count;i++) if (a==major_id[i])
+            if (status!="" && status!=".") {
+                if (listing) cell_set(n,2,"(" status ")"); else problem[n]=status
+            }
+            mark=(n==1 ? "DEFAULT" : (alias=="" && a==current ? "global" : ""))
+            if (n>1 && alias=="") for (i=1;i<=major_count;i++) if (a==major_id[i])
                 mark=mark (mark!="" ? "," : "") major_name[i]
             cell_set(n,5,mark)
+            if (show_home) cell_set(n,6,home)
         }
         BEGIN {major_count=split(majors,parts," "); for (i=1;i<=major_count;i++) {
             split(parts[i],pair,":"); major_name[i]=pair[1]; major_id[i]=pair[2]
-        }; add("ID","DISTRIBUTION","VERSION","JVM")}
-        NF {add($1,$2,$12,$4,$7)}
+        }; add("ID","DISTRIBUTION","VERSION","JVM","","JDK HOME")}
+        NF {
+            # Remote ambiguity rows append upstream TSV fields in these positions.
+            if (listing) add($1,$2,$12,$4,$7,$13,$14)
+            else add($1,$2,$12,$4,$7)
+        }
         END {for (r=1;r<=n;r++) {
             if (problem[r]!="") {printf "%s\t(%s)\n",cells[r,1],problem[r]; continue}
-            row_print(r,5)
+            row_print(r,show_home ? 6 : 5)
         }}'
 }
 
@@ -1540,7 +1753,7 @@ case "$command" in
 esac
 shift
 if [ "$#" -eq 1 ] && [ "$1" = --help ]; then help_text; exit 0; fi
-selector= option= major_option= force_env= show_type=
+selector= option= major_option= force_env= show_type= show_home=
 if [ "$command" = exec ]; then
     [ "$#" -gt 0 ] && [ -n "$1" ] || {
         error 'usage: jvm exec <selector> [--] <command> [args...]'; exit 2;
@@ -1562,6 +1775,9 @@ else
             available:-t)
                 [ -z "$show_type" ] || { error 'duplicate flag'; exit 2; }
                 show_type=1 ;;
+            list:-h)
+                [ -z "$show_home" ] || { error 'duplicate flag'; exit 2; }
+                show_home=1 ;;
             env:-f)
                 [ -z "$force_env" ] || { error 'duplicate flag'; exit 2; }
                 force_env=1 ;;
@@ -1585,7 +1801,8 @@ if [ -z "$selector" ]; then
 fi
 case "$command" in
     default) installation_selector "$selector" local || { default_usage; exit 2; } ;;
-    install|home|env|exec) installation_selector "$selector" local || exit $? ;;
+    home|env|exec) environment_alias "$selector" || installation_selector "$selector" local || exit $? ;;
+    install) installation_selector "$selector" local || exit $? ;;
     uninstall) installation_selector "$selector" local no-range || exit $? ;;
 esac
 case "$command" in
@@ -1605,22 +1822,16 @@ case "$command" in
         fi ;;
 esac
 [ "$command" != exec ] || execution_umask=$(umask)
-resolved_selector=$selector
-case "$command" in
-    default|home|env|exec)
-        if [ -n "$selector" ]; then
-            config_policy=
-            [ "$command" = default ] || config_policy=config
-            ensure_installed "$selector" "$major_option" "$config_policy" || exit $?
-            resolved_selector=$INSTALLED_ID
-        fi ;;
-esac
+if [ "$command" = default ] && [ -n "$selector" ]; then
+    ensure_installed "$selector" "$major_option" || exit $?
+    selector=$INSTALLED_ID
+fi
 case "$command" in
     available) available "$selector" ;;
     list) list_installed "$selector" ;;
     install) install_jdk "$selector" "$option" '' config ;;
     uninstall) uninstall_jdk "$selector" ;;
-    default) default_jdk "$resolved_selector" "${major_option:-default}" ;;
-    home|env) home_environment "$command" "$resolved_selector" "$selector" ;;
-    exec) run_jdk "$resolved_selector" "$@" ;;
+    default) default_jdk "$selector" "${major_option:-default}" ;;
+    home|env) home_environment "$command" "$selector" ;;
+    exec) run_jdk "$selector" "$@" ;;
 esac

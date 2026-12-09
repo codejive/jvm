@@ -1,5 +1,45 @@
 # Discovery, installation and uninstallation verification
 
+## Optional JDK home paths (2026-12-09)
+
+The listing checks cover the five-column default and the `JDK HOME` column
+with `-h`. They exercise flag placement, the `l` alias, direct environment
+selectors, and diagnostic rows. Git Bash passed the help, home/env,
+`--inventory`, `--types`, and native Windows junction checks. Windows
+PowerShell 5.1 passed all 35 offline smoke checks. Syntax checks and
+`git diff --check` passed. Native Linux, macOS, Cygwin, standalone MSYS2,
+and Bash 3.2 remain unverified for this change.
+
+## Environment JDK matching (2026-12-09)
+
+`bash tests/home-env.sh` and `tests/powershell.ps1` check environment selection
+through `home`, `env` and `exec`, with isolated HOME, XDG storage, PATH and
+JAVA_HOME. Fixtures cover major precedence, direct aliases, renamed manifests,
+legacy and missing metadata, PATH masking, configured selectors and list
+order. The Bash harness checks that an environment hit makes no transfers and
+preserves the managed inventory. `tests/default-native-windows.sh` checks
+physical resolution of native junctions from both aliases. A genuine
+selection miss uses a tar fixture in Bash `--ranges` and a ZIP fixture in
+PowerShell with an isolated transfer substitute.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/powershell.ps1 -AutoInstallOnly
+```
+
+Git Bash 5.3.20 passed all 56 offline discovery checks, the home/env/exec
+harness, the native Windows junction smoke, and the `--inventory`, `--ranges`
+and `--types` suites in `tests/install.sh`. The broader `--selection` suite
+stopped at a ZIP case because `unzip` was unavailable.
+
+Windows PowerShell 5.1 passed all 35 offline smoke checks, including the
+fixture auto-install. The focused `-AutoInstallOnly` check also passed.
+
+Bash syntax, PowerShell parsing and `git diff --check` passed. The Bash
+entry point measures 78,664 bytes and the PowerShell entry point 87,412 bytes.
+Both use LF line endings. ShellCheck was unavailable. Native Linux, macOS,
+Cygwin, standalone MSYS2 and Bash 3.2 were unverified for this change. The
+fixtures do not run a real JDK.
+
 ## Executable test wrapper repair (2026-11-06)
 
 The first hosted run of the performance changes passed PowerShell, Git Bash

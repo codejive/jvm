@@ -1,4 +1,4 @@
-param([string]$PowerShellExecutable = (Join-Path $PSHOME 'powershell.exe'))
+param([string]$PowerShellExecutable = (Join-Path $PSHOME 'powershell.exe'), [switch]$AutoInstallOnly)
 
 $ErrorActionPreference = 'Stop'
 if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -lt 1) {
@@ -12,7 +12,8 @@ $oldEnvironment = @{}
 $script:passed = 0
 $script:processCount = 0
 $suiteTimer = [Diagnostics.Stopwatch]::StartNew()
-foreach ($name in @('HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'JVM_TEST_ARGS')) {
+foreach ($name in @('HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME',
+        'JVM_TEST_ARGS', 'JAVA_HOME', 'PATH')) {
     $oldEnvironment[$name] = [Environment]::GetEnvironmentVariable($name)
 }
 
@@ -20,6 +21,40 @@ function Write-TestPass {
     param([string]$Description)
     $script:passed++
     [Console]::Out.WriteLine("ok $script:passed - $Description")
+}
+
+function New-MatchingJdk {
+    param([string]$Directory, [string]$Version, [string]$Distro, [string]$Vm = 'hotspot')
+    [void][IO.Directory]::CreateDirectory((Join-Path $Directory 'bin'))
+    foreach ($launcher in @('java.exe', 'javac.exe')) {
+        [IO.File]::WriteAllText((Join-Path $Directory "bin\$launcher"), '')
+    }
+    if ($Version) {
+        [IO.File]::WriteAllLines((Join-Path $Directory 'release'), @('JAVA_VERSION="' + $Version + '"'))
+    }
+    if ($Distro) {
+        $row = @('ga', 'windows', $arch, 'jdk', $Vm, '', $Distro, $Version, $Version, 'zip',
+            'https://example.invalid/jdk.zip', '', '', ('0' * 64), '[]')
+        [IO.File]::WriteAllLines((Join-Path $Directory '.jvm-manifest'), @('jvm-manifest-v1', ($row -join [char]9), ''))
+    }
+}
+
+function Assert-MatchingList {
+    param([string]$Selector, [string[]]$Ids, [switch]$ShowHome)
+    $command = @('list')
+    if ($Selector) { $command += $Selector }
+    if ($ShowHome) { $command += '-h' }
+    $rows = (Invoke-JvmTest $command -Redirect) -split '\r?\n'
+    if ($ShowHome) {
+        if ($rows[0] -notmatch 'JDK HOME$') { throw 'List -h omitted the JDK HOME column.' }
+    } elseif ($rows[0] -notmatch 'DEFAULT$' -or ($rows -join [char]10).Contains($testRoot)) {
+        throw 'List exposed paths without -h.'
+    }
+    $actual = @($rows | Select-Object -Skip 1 | ForEach-Object { ($_ -split '\t')[0] })
+    $pattern = '^25\.0\.(9|10)-temurin$'
+    Assert-Equal (($actual -replace $pattern, '25-temurin') -join ',') (($Ids -replace $pattern, '25-temurin') -join ',') 'List major order mismatch.'
+    Assert-Equal (($actual | Sort-Object) -join ',') (($Ids | Sort-Object) -join ',') 'List rows mismatch.'
+    return $rows
 }
 
 function Assert-Equal {
@@ -74,6 +109,8 @@ function Invoke-JvmTest {
         } else {
             $command = $invocation + " > '$redirectOut' 2> '$redirectErr'; exit " + '$LASTEXITCODE'
         }
+        # Keep offline assertions local even if a regression attempts a transfer.
+        $command = "[Net.WebRequest]::DefaultWebProxy = New-Object Net.WebProxy 'http://127.0.0.1:1'; " + $command
         $allArguments = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
             '-Command', $command)
     } elseif ($Interactive) {
@@ -109,6 +146,49 @@ function Invoke-JvmTest {
     }
     if ($Streams) { return [pscustomobject]@{ Out = $outText.TrimEnd(); Err = $errText.TrimEnd() } }
     return $output.TrimEnd()
+}
+
+function Assert-FixtureAutoInstall {
+    param([string]$Architecture)
+    # Replace transport in a private script copy and run the real command,
+    # resolver, checksum, extraction and publication against fixture bytes.
+    $env:XDG_DATA_HOME = Join-Path $testRoot 'fixture data'
+    $env:XDG_CACHE_HOME = Join-Path $testRoot 'fixture cache'
+    $inventory = Join-Path $env:XDG_DATA_HOME 'jvm\jdks'
+    $fixtureScript = Join-Path $testRoot 'fixture-transfer.ps1'
+    $fixtureArchive = Join-Path $testRoot 'fixture-jdk.zip'
+    Copy-Item -LiteralPath (Join-Path $repository 'tests\fixtures\archives\windows.zip') -Destination $fixtureArchive
+    $fixtureLength = (Get-Item -LiteralPath $fixtureArchive).Length
+    $fixtureSha = (Get-FileHash -LiteralPath $fixtureArchive -Algorithm SHA256).Hash.ToLowerInvariant()
+    $fixtureFields = @('ga', 'windows', $Architecture, 'jdk', 'hotspot', '', 'temurin',
+        '29.0.1', '29.0.1', 'zip', 'https://fixtures.invalid/jdk.zip', 'jdk.zip', $fixtureLength, $fixtureSha, '[]')
+    [IO.File]::WriteAllLines((Join-Path $testRoot 'fixture-index.tsv'), @('header', ($fixtureFields -join [char]9)))
+    $transportFixture = @'
+    function Invoke-HttpsTransfer {
+        param([string]$Url, [string]$OutputPath)
+        if ($Url -ceq 'https://fixtures.invalid/jdk.zip') { $file = 'fixture-jdk.zip' }
+        elseif ($Url -ceq "$($script:BaseUrl)/metadata/all/windows/$($script:Arch)/jdk-latest.tsv") {
+            $file = 'fixture-index.tsv'
+        } else { throw "Unexpected fixture URL $Url" }
+        [IO.File]::AppendAllText((Join-Path $PSScriptRoot 'fixture-transfers.log'), $file + [Environment]::NewLine)
+        [IO.File]::Copy((Join-Path $PSScriptRoot $file), $OutputPath, $true)
+        return [pscustomobject]@{ Status = 200; ETag = ''; LastModified = '' }
+    }
+    Invoke-Jvm @($args)
+'@
+    $originalScriptPath = $scriptPath
+    [IO.File]::WriteAllText($fixtureScript, [IO.File]::ReadAllText($scriptPath).Replace('    Invoke-Jvm @($args)', $transportFixture))
+    try {
+        $scriptPath = $fixtureScript
+        $streams = Invoke-JvmTest @('home', '29') -Redirect -Streams
+        Assert-Equal $streams.Out (Join-Path $inventory '29') 'Auto-install did not return the stable major reference.'
+        if ($streams.Err -notmatch 'Successfully installed 29.0.1-temurin') { throw 'Auto-install omitted success.' }
+    } finally { $scriptPath = $originalScriptPath }
+    $requests = [IO.File]::ReadAllLines((Join-Path $testRoot 'fixture-transfers.log'))
+    Assert-Equal ($requests -join ',') 'fixture-index.tsv,fixture-jdk.zip' 'Auto-install did not make exactly two fixture transfers.'
+    $installedHome = Invoke-JvmTest @('home', '29.0.1-temurin') -Redirect
+    Assert-Equal $installedHome (Join-Path $inventory '29.0.1-temurin') 'The installed JDK could not be resolved offline.'
+    Write-TestPass 'a genuine miss installs the checked ZIP fixture and resolves the published managed JDK'
 }
 
 function Assert-DefaultUsage {
@@ -181,10 +261,25 @@ try {
     [Environment]::SetEnvironmentVariable('XDG_DATA_HOME', $data)
     [Environment]::SetEnvironmentVariable('XDG_CACHE_HOME', $cache)
     [Environment]::SetEnvironmentVariable('XDG_CONFIG_HOME', $config)
+    $env:XDG_STATE_HOME = Join-Path $testRoot 'state'
+    $env:JAVA_HOME = $null
+    $env:PATH = "$([Environment]::SystemDirectory);$PSHOME"
     $argsFile = Join-Path $testRoot 'exec arguments.txt'
     [Environment]::SetEnvironmentVariable('JVM_TEST_ARGS', $argsFile)
     # Ignore configuration in the contributor's working directory.
     Push-Location $testRoot
+    $archValue = [Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITEW6432')
+    if (-not $archValue) { $archValue = [Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITECTURE') }
+    switch -Regex ($archValue) {
+        '^(AMD64|x64)$' { $arch = 'x86_64'; break }
+        '^(ARM64|AArch64)$' { $arch = 'aarch64'; break }
+        '^(x86|i[3-6]86)$' { $arch = 'i686'; break }
+        default { throw "Unsupported test architecture: $archValue" }
+    }
+    if ($AutoInstallOnly) {
+        Assert-FixtureAutoInstall $arch
+        return
+    }
     foreach ($arguments in @(@('--version'), @('--help'), @('list'), @('default'), @('default', '21'))) {
         $streams = Invoke-JvmTest $arguments -Redirect -Streams
         if (-not $streams.Out) { throw 'Primary result was not captured by >.' }
@@ -241,14 +336,6 @@ try {
     }
     Write-TestPass 'invalid selectors and malformed exec arguments exit 2 without manager state'
 
-    $archValue = [Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITEW6432')
-    if (-not $archValue) { $archValue = [Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITECTURE') }
-    switch -Regex ($archValue) {
-        '^(AMD64|x64)$' { $arch = 'x86_64'; break }
-        '^(ARM64|AArch64)$' { $arch = 'aarch64'; break }
-        '^(x86|i[3-6]86)$' { $arch = 'i686'; break }
-        default { throw "Unsupported test architecture: $archValue" }
-    }
     $id = '21.0.1-temurin'
     $install = Join-Path (Join-Path $data 'jvm\jdks') $id
     [void][IO.Directory]::CreateDirectory((Join-Path $install 'bin'))
@@ -644,6 +731,175 @@ try {
     if (Test-Path -LiteralPath $secondInstall) { throw 'Uninstall left the replacement behind.' }
     Write-TestPass 'uninstall removes both installation directories'
 
+    Remove-Item -LiteralPath $projectConfig
+    $env:XDG_DATA_HOME = Join-Path $testRoot 'matching data'
+    $env:XDG_CACHE_HOME = Join-Path $testRoot 'matching cache'
+    $inventory = Join-Path $env:XDG_DATA_HOME 'jvm\jdks'
+    $tools = $env:PATH
+    $external25 = Join-Path $testRoot 'first JDK 25'
+    $other25 = Join-Path $testRoot 'second JDK 25'
+    $external21 = Join-Path $testRoot 'JDK 21'
+    $unknownJdk = Join-Path $testRoot 'unknown JDK'
+    New-MatchingJdk $external25 '25.0.2+1'
+    New-MatchingJdk $other25 '25.0.3'
+    New-MatchingJdk $external21 '21.0.2'
+    New-MatchingJdk $unknownJdk
+    [IO.File]::WriteAllText((Join-Path $external21 '.jvm-manifest'), 'malformed manifest')
+    foreach ($alias in @('path', 'home')) {
+        foreach ($command in @('list', 'home', 'env', 'exec')) {
+            $arguments = @($command, $alias)
+            if ($command -eq 'exec') { $arguments += 'no-such-command' }
+            $streams = Invoke-JvmTest $arguments -ExpectedExitCode 1 -Redirect -Streams
+            Assert-Equal $streams.Out '' 'Missing alias printed stdout.'
+            $source = if ($alias -eq 'path') { 'PATH' } else { 'JAVA_HOME' }
+            if ($streams.Err -cnotmatch $source) { throw "Missing $alias omitted its source." }
+        }
+    }
+    $env:Path = "$external25\bin;$tools"
+    Assert-Equal (Invoke-JvmTest @('home') -Redirect) $external25 'Environment ignored on fallback major.'
+    if (Test-Path -LiteralPath $env:XDG_DATA_HOME) { throw 'Environment-only selection created storage.' }
+
+    $managed21 = Join-Path $inventory '21.0.1-temurin'
+    New-MatchingJdk $managed21 '21.0.1' 'temurin'
+    Assert-Equal (Invoke-JvmTest @('home', 'temurin-21+') -Redirect) $managed21 'Missing manifest matched a distro.'
+    foreach ($version in @('8.0.1', '23.0.1', '25.0.9', '25.0.10', '26.0.1')) {
+        New-MatchingJdk (Join-Path $inventory "$version-temurin") $version 'temurin'
+    }
+    New-MatchingJdk (Join-Path $inventory 'path')
+    New-MatchingJdk (Join-Path $inventory 'home')
+    $managed25 = Join-Path $inventory '25.0.10-temurin'
+    $env:JAVA_HOME = $external21
+    Assert-Equal (Invoke-JvmTest @('home', '21+') -Redirect) $external25 'PATH did not win at higher major.'
+    $env:Path = "$external21\bin;$tools"
+    $env:JAVA_HOME = $external25
+    Assert-Equal (Invoke-JvmTest @('home', '21+') -Redirect) $external25 'JAVA_HOME did not win at higher major.'
+    $env:Path = "$external25\bin;$tools"
+    $env:JAVA_HOME = $other25
+    Assert-Equal (Invoke-JvmTest @('home', '21+') -Redirect) $external25 'PATH did not win the major tie.'
+    $env:JAVA_HOME = $external21
+    Assert-Equal (Invoke-JvmTest @('home', '21..24') -Redirect) $external21 'Bounded range ignored JAVA_HOME.'
+    Assert-Equal (Invoke-JvmTest @('home', '25.0.10-temurin') -Redirect) $managed25 'Exact managed ID lost precedence.'
+    $brokenLink = Join-Path $inventory '25'
+    $temporaryTarget = Join-Path $inventory 'temporary target'
+    [void][IO.Directory]::CreateDirectory($temporaryTarget)
+    [void](New-Item -ItemType Junction -Path $brokenLink -Target $temporaryTarget)
+    [IO.Directory]::Delete($temporaryTarget)
+    Invoke-JvmTest @('home', '25') -ExpectedExitCode 1 -Redirect | Out-Null
+    [IO.Directory]::Delete($brokenLink)
+    $env:JAVA_HOME = $null
+    Assert-Equal (Invoke-JvmTest @('home', '21') -Redirect) $managed21 'Managed exact major was skipped.'
+    Write-TestPass 'environment matches outrank higher managed majors and preserve exact managed IDs and reference errors'
+
+    $linkedHome = Join-Path $testRoot 'linked home'
+    [void](New-Item -ItemType Junction -Path $linkedHome -Target $external21)
+    $linkedBin = Join-Path $testRoot 'linked bin'
+    [void](New-Item -ItemType Junction -Path $linkedBin -Target (Join-Path $external25 'bin'))
+    $env:JAVA_HOME = $linkedHome
+    $env:Path = "$linkedBin;$tools"
+    Assert-Equal (Invoke-JvmTest @('home', 'path') -Redirect) $external25 'PATH did not resolve its junction.'
+    Assert-Equal (Invoke-JvmTest @('home', 'home') -Redirect) $external21 'JAVA_HOME did not resolve its junction.'
+    $probePath = Join-Path $external25 'bin\probe.exe'
+    Copy-Item -LiteralPath $PowerShellExecutable -Destination $probePath
+    $probeArguments = @('probe.exe', '-NoProfile', '-NonInteractive', '-Command',
+        '[Console]::Out.Write($env:JAVA_HOME + "|" + ($env:PATH -split ";")[0])')
+    $envText = Invoke-JvmTest @('env', '21+') -Redirect
+    $savedPath = $env:Path
+    Invoke-Expression $envText
+    Assert-Equal "$env:JAVA_HOME|$(($env:PATH -split ';')[0])" "$external25|$external25\bin" 'Env selected a different JDK.'
+    $env:JAVA_HOME = $linkedHome
+    $env:Path = $savedPath
+    $childResult = Invoke-JvmTest (@('exec', '21+', '--') + $probeArguments) -Redirect
+    Assert-Equal $childResult "$external25|$external25\bin" 'Exec selected a different JDK.'
+    [IO.File]::WriteAllLines($projectConfig, @('java=21..24'))
+    Assert-Equal (Invoke-JvmTest @('home') -Redirect) $external21 'Configured home ignored the environment.'
+    $probeArguments[0] = $probePath
+    $childResult = Invoke-JvmTest (@('exec', '_') + $probeArguments) -Redirect
+    Assert-Equal $childResult "$external21|$external21\bin" 'Exec placeholder ignored the environment.'
+    [IO.File]::Delete($projectConfig)
+    [IO.File]::WriteAllLines($userConfig, @('java=home'))
+    Assert-Equal (Invoke-JvmTest @('home') -Redirect) $external21 'Configured alias ignored JAVA_HOME.'
+    [IO.File]::Delete($userConfig)
+    Write-TestPass 'home, env and exec agree on physical junctions, paths with spaces and configured selectors'
+
+    $inventoryIds = @('path', 'home', '26.0.1-temurin', '25.0.10-temurin',
+        '25.0.9-temurin', '23.0.1-temurin', '21.0.1-temurin', '8.0.1-temurin', 'home', 'path')
+    Assert-MatchingList '' $inventoryIds | Out-Null
+    $rows = @(Assert-MatchingList '' $inventoryIds -ShowHome)
+    if (-not $rows[1].EndsWith($external25) -or -not $rows[-1].EndsWith((Join-Path $inventory 'path'))) {
+        throw 'List omitted or confused the physical paths of the reserved-name collision.'
+    }
+    Assert-MatchingList '21..25' @('path', 'home', '25.0.10-temurin', '25.0.9-temurin',
+        '23.0.1-temurin', '21.0.1-temurin') | Out-Null
+    $env:JAVA_HOME = $external25
+    Assert-MatchingList '25' @('path', 'home', '25.0.10-temurin', '25.0.9-temurin') | Out-Null
+    $env:JAVA_HOME = $unknownJdk
+    Assert-MatchingList 'home' @('home') | Out-Null
+    $rows = @(Assert-MatchingList 'home' @('home') -ShowHome)
+    if (-not $rows[1].EndsWith($unknownJdk)) { throw 'List -h omitted the direct alias path.' }
+    $aliasedList = Invoke-JvmTest @('l', '-h', 'home') -Redirect
+    if ($aliasedList -notmatch 'JDK HOME' -or -not $aliasedList.EndsWith($unknownJdk)) {
+        throw 'The l alias omitted the direct alias path.'
+    }
+    Invoke-JvmTest @('list', '-h', 'home', '-h') -ExpectedExitCode 2 -Redirect | Out-Null
+    Invoke-JvmTest @('available', '-h') -ExpectedExitCode 2 -Redirect | Out-Null
+    Assert-MatchingList '21' @('21.0.1-temurin') | Out-Null
+    $env:JAVA_HOME = $null
+    $env:Path = $tools
+    Assert-MatchingList '21+' @('26.0.1-temurin', '25.0.10-temurin', '25.0.9-temurin',
+        '23.0.1-temurin', '21.0.1-temurin') | Out-Null
+    Write-TestPass 'offline list shows aliases, duplicate homes, collisions and managed rows in numeric major order'
+
+    $legacy = Join-Path $testRoot 'legacy JDK'
+    New-MatchingJdk $legacy '1.8.0_482-b08'
+    $env:JAVA_HOME = $legacy
+    Assert-Equal (Invoke-JvmTest @('home', '8') -Redirect) $legacy 'Legacy release version did not match.'
+    $shim = Join-Path $testRoot 'shim'
+    [void][IO.Directory]::CreateDirectory($shim)
+    [IO.File]::WriteAllText((Join-Path $shim 'java.exe'), '')
+    $env:Path = "$shim;$external25\bin;$tools"
+    Invoke-JvmTest @('home', 'path') -ExpectedExitCode 1 -Redirect | Out-Null
+    $jreBin = Join-Path $shim 'bin'
+    [void][IO.Directory]::CreateDirectory($jreBin)
+    [IO.File]::Move((Join-Path $shim 'java.exe'), (Join-Path $jreBin 'java.exe'))
+    $env:Path = "$jreBin;$external25\bin;$tools"
+    Assert-Equal (Invoke-JvmTest @('home', '25..25') -Redirect) $managed25 'PATH searched beyond the active JRE.'
+    $env:Path = $tools
+
+    $renamed = Join-Path $testRoot 'renamed Graal'
+    New-MatchingJdk $renamed '24.0.2' 'graalvm-community' 'graalvm'
+    [IO.File]::Delete((Join-Path $renamed 'release'))
+    $env:JAVA_HOME = $renamed
+    Assert-Equal (Invoke-JvmTest @('home', 'graalvm-community-24+') -Redirect) $renamed 'Renamed manifest did not match distro.'
+    Assert-Equal (Invoke-JvmTest @('home', '24.0.2-graalvm-community') -Redirect) $renamed 'Renamed manifest did not match full ID.'
+    Assert-MatchingList 'graalvm-community' @('home') | Out-Null
+    $graalEnv = Invoke-JvmTest @('env', 'home') -Redirect
+    if ($graalEnv -notmatch '\$env:GRAALVM_HOME') { throw 'GraalVM manifest did not affect env.' }
+    $probeArguments[-1] = '[Console]::Out.Write($env:GRAALVM_HOME)'
+    Assert-Equal (Invoke-JvmTest (@('exec', 'home') + $probeArguments) -Redirect) $renamed 'GraalVM manifest did not affect exec.'
+
+    $defaultLink = Join-Path $inventory 'default'
+    [void](New-Item -ItemType Junction -Path $defaultLink -Target $managed25)
+    $env:JAVA_HOME = $defaultLink
+    $env:Path = "$defaultLink\bin;$tools"
+    Assert-Equal (Invoke-JvmTest @('home') -Redirect) $defaultLink 'Omitted selector lost the stable default.'
+    Assert-Equal (Invoke-JvmTest @('home', 'home') -Redirect) $managed25 'JAVA_HOME did not resolve the managed default.'
+    Assert-Equal (Invoke-JvmTest @('home', 'path') -Redirect) $managed25 'PATH did not resolve the managed default.'
+    $rows = @(Assert-MatchingList '25' @('path', 'home', '25.0.10-temurin', '25.0.9-temurin') -ShowHome)
+    $managedRow = $rows | Where-Object { $_ -match '^25\.0\.10-temurin\t' }
+    if ($rows[1] -match '\tglobal\t' -or $rows[2] -match '\tglobal\t' -or $managedRow -notmatch '\tglobal\t') {
+        throw 'The default marker was not limited to the managed row.'
+    }
+    if ((Test-Path -LiteralPath $env:XDG_CACHE_HOME) -or (Test-Path -LiteralPath (Join-Path $inventory '..\tmp'))) {
+        throw 'Environment matching created cache or staging storage.'
+    }
+    [IO.Directory]::Delete($defaultLink)
+    [IO.Directory]::Delete($linkedBin)
+    [IO.Directory]::Delete($linkedHome)
+    Write-TestPass 'literal release metadata, PATH masking, renamed GraalVM manifests and managed junctions work offline'
+
+    $env:PATH = "$external25\bin;$tools"
+    $env:JAVA_HOME = $external21
+    Assert-FixtureAutoInstall $arch
     [Console]::Out.WriteLine("PASS: $script:passed PowerShell smoke checks (offline; synthetic JDKs) using $PowerShellExecutable.")
 } finally {
     [Console]::Out.WriteLine(('PowerShell suite: {0:N2}s, {1} test processes' -f $suiteTimer.Elapsed.TotalSeconds, $script:processCount))
