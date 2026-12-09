@@ -488,8 +488,8 @@ no stale default grammar references remain. Distributed sizes: `jvm` 68,477
 bytes, `jvm.ps1` 78,178 bytes, `jvm.cmd` 116 bytes; both entry points retain LF
 endings. ShellCheck was unavailable. No live downloads, real-JDK or native
 Windows Bash junction smoke, alternative shells, Bash 3.2, PowerShell 7, or
-additional native platforms were run. The PowerShell network/archive paths
-remain unverified as described in SPEC.
+additional native platforms were run. This run did not exercise the PowerShell
+network or archive paths.
 
 Underscore placeholder verification (2026-11-03): exec/x now use `_` for
 configuration/default/fallback selection in both entry points. Help, examples,
@@ -632,8 +632,12 @@ On 2026-11-02, it passed under Windows PowerShell 5.1.26100.9711, covering
 offline list/home/env, automatic and per-major defaults, junction
 creation/replacement/removal, selected-JDK execution, argument preservation,
 and uninstall.
-Network transfers and archive installation are not exercised by this smoke
-suite.
+Outstanding offline coverage includes index fetching, conditional requests
+and 304 responses, HTTP failures, ZIP and `tar.gz` installation, checksum
+mismatches, and archive traversal and link rejection. A loopback HTTP fixture
+could exercise these paths. Native verification gaps include interrupted
+junction replacement on Cygwin and MSYS2, default replacement on macOS, and
+real-JDK execution beyond the recorded Git Bash run.
 
 The home/env and PowerShell suites also check the `Use:` comment's invocation
 path and run its suggested command from a relative path containing spaces and an

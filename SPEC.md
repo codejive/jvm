@@ -3,18 +3,9 @@
 `jvm` is a small command line tool for obtaining and selecting Java Development
 Kits (JDKs). Projects commit a copy of the tool and invoke it directly; no
 separate JDK manager is needed. Downloads and user preferences are shared by all
-project copies. This document describes the current behavior of both
-implementations: the Bash script `jvm` and the native Windows PowerShell 5.1
-script `jvm.ps1`. Verification procedures and results live in
-[tests/README.md](tests/README.md).
-
-## Licensing
-
-The project uses the MIT license in [LICENSE](LICENSE). The distributed runtime
-scripts (`jvm`, `jvm.ps1`, `jvm.cmd`) and standalone installers
-(`web/install.sh`, `web/install.ps1`) embed the full license notice so copies
-can be redistributed with their required notices in the files themselves.
-Downloaded JDKs retain their respective licenses.
+project copies. This document describes the current behavior of the Bash
+script `jvm`, its native Windows PowerShell 5.1 counterpart `jvm.ps1`,
+the `jvm.cmd` launcher, and the standalone tool installers.
 
 ## Commands
 
@@ -581,8 +572,8 @@ populated fields, checksums, URLs or feature syntax, either fetched or cached,
 skips only the header row, and prints each ID once (first row wins, with its
 display fields) without comparing builds. Backslash escapes (`\\`, `\t`, `\r`,
 `\n`) in unused text are left alone; literal tabs are field boundaries and CRLF
-endings are stripped. Upstream errors are fixed upstream. Installation (not
-discovery) requires a unique row after the archive-format preference.
+endings are stripped. Installation requires a unique row after the
+archive-format preference.
 
 ### Cache
 
@@ -607,14 +598,14 @@ Last-Modified and last-check metadata.
   (artifact) limits; wget a 15 s connect/read timeout with one attempt.
   PowerShell uses `HttpWebRequest` with equivalent behavior.
 
-## Implementation constraints
+## Runtime requirements
 
 - **Bash `jvm`**: one file, executable and runnable as `bash ./jvm`; LF line
   endings and a Bash shebang. Supports Bash 3.2 and later on Linux and macOS
   (no associative arrays or newer features). Windows support targets current
   Cygwin, MSYS2 and Git Bash versions; Bash 3.2 on Windows is outside the
-  supported scope and is not built or tested. Uses
-  Bash plus ordinary utilities and no Python, Perl, Ruby, Node.js or `jq`;
+  supported scope. The script uses Bash plus ordinary utilities and no Python,
+  Perl, Ruby, Node.js or `jq`;
   no general JSON parser exists. GNU-only behavior is not assumed (`readlink
   -f`, `sort -V`, `stat`, `sed -i`, `mv -T`); capabilities are detected and
   missing ones give an actionable error. Required capabilities per command:
@@ -626,16 +617,13 @@ Last-Modified and last-check metadata.
   PowerShell 5.1 using built-in .NET only (no Bash, PowerShell Core features or
   packages). It follows the same selectors, configuration, storage layout, cache
   lifetime, manifest, defaults and offline-first policy. Paths are native
-  Windows paths and directory junctions provide references. The two
-  implementations MUST behave alike wherever the platform allows; any
-  difference is a documented boundary below, and a behavior change applies to
-  both in one change.
+  Windows paths and directory junctions provide references. Platform-specific
+  behavior is described below.
 - **`jvm.cmd`**: a thin launcher for `cmd.exe` and double-click use. It runs
   the `jvm.ps1` beside it with `powershell.exe -NoProfile -ExecutionPolicy
   Bypass -File`, adds the leading `--cmd` output signal, forwards all user
   arguments and returns its exit code. It contains no parsing logic.
-- Fixtures, tests and contributor tooling stay outside the shipped scripts and
-  are never runtime dependencies. No runtime dependency on Java.
+- Both entry points can run before any JDK is installed.
 
 ### PowerShell boundaries
 
@@ -660,24 +648,11 @@ Last-Modified and last-check metadata.
 
 ## Tool installer
 
-The static landing page (`web/index.html`) presents Unix and PowerShell tool
-installation commands, the follow-up `jvm install` command, and discovery,
-installation and execution examples. It uses a responsive layout with links to
-the GitHub repository and documentation. Each command has a keyboard-accessible
-copy button when JavaScript is enabled, with success feedback announced to
-assistive technology. If clipboard access fails, the command is selected for
-manual copying and the page reports the failure. Commands remain readable and
-selectable without JavaScript. Styling and icons are self-contained with no
-external runtime assets or dependencies. The local `web/duke-claw.png` artwork
-appears above the main heading in the left column; the header uses a text-only
-wordmark.
-
-`web/install.sh` and `web/install.ps1` implement standalone local or user-wide tool
-installation; public URLs require the maintainer publication sequence in
-[RELEASING.md](RELEASING.md). They install no JDK, never select a default, never
-modify project copies during user installation and introduce no `use` command.
-The defaults proposed in
-[INSTALLER_PLAN.md](INSTALLER_PLAN.md) were approved for this implementation.
+The standalone installers at `https://getjvm.dev/install.sh` and
+`https://getjvm.dev/install.ps1` copy the tool into a project or install it
+for the current user. Downloading and selecting a JDK are separate manager
+commands. The installer URLs are unversioned. The version option selects the
+tool release to install.
 
 ```text
 install.sh [--version major.minor.patch]
@@ -731,17 +706,15 @@ inspect entry names, counts, types or payload sizes. The publisher produces
 `jvm`, `jvm.ps1`, `jvm.cmd` and `latest.txt` at the archive root.
 The archived `latest.txt` is an exact copy of `web/latest.txt`, matching the
 standalone release asset. Installers copy only scripts to the destination.
+The installers require the archive even for a pinned release.
 There is no JSON parsing or execution of downloaded tool scripts.
 Checksums detect inconsistent or corrupt release content; they share the HTTPS
 publisher trust channel and are not independent signatures.
 
 Bash needs `tar` with gzip support; PowerShell uses the built-in `tar.exe`, first
 looking in the Windows system directory, then on PATH. A missing extractor
-fails clearly before downloads. Windows tar support was verified 2026-11-05
-against Microsoft's [tar documentation](https://learn.microsoft.com/en-us/windows/tar)
-and [Windows 10 version 1803 announcement](https://devblogs.microsoft.com/commandline/windows10v1803/).
-The supported Windows baseline includes this capability; no ZIP release or
-downloaded extractor is needed.
+fails before downloads. The supported Windows baseline includes
+[tar.exe](https://learn.microsoft.com/en-us/windows/tar).
 
 Downloads use the standard redirect handling of curl, wget or .NET WebClient.
 Curl restricts protocols to HTTPS; wget and WebClient use their built-in redirect
@@ -869,65 +842,9 @@ documented in README: remove the installed scripts and selected managed
 profile blocks or registry entries, preserving JDKs/config/cache and unrelated
 environment settings.
 
-### Publication
-
-Release and Pages workflows are checked in. Releases
-are built from an explicit existing `v<version>` tag after the offline test
-matrix passes. Release assets are `jvm.tar.gz`, `jvm.tar.gz.sha256` and
-`latest.txt`, published via a draft and never overwritten. The archive preserves
-the three scripts and `latest.txt` byte for byte, uses a fixed flat layout and
-normalized metadata, and is reproducible for the same inputs. Each release includes `latest.txt`,
-copied byte for byte from `web/latest.txt`; packaging requires its version to match the release version
-with one final LF. Update this source file alongside the runtime version
-constants before tagging. Individual payload assets and the old `SHA256SUMS`
-manifest are no longer published. New installers require the archive assets;
-releases containing only individual payloads are not compatible with them.
-
-Pages uploads the current default branch's `web/` directory directly and
-publishes it at the site root, with no `/web/` prefix. It does not download or
-extract release archives, run the test matrix, or run a release preflight.
-Pushes affecting `web/` or `pages.yml`, and manual dispatch, trigger Pages. The
-workflow uses the `github-pages` environment and refuses stale queued revisions.
-
-The installers are unversioned public files at `/install.sh` and `/install.ps1`,
-published from `web/`. Only the tool payloads (`jvm`, `jvm.ps1`, `jvm.cmd`) are
-versioned as runtime releases; their release archive also carries `latest.txt`
-metadata. Installer `--version` / `-Version` selects the tool version to install,
-not an installer version. Pages publishes `web/latest.txt` as-is; maintainers
-must ensure that pointer names an available runtime release. Pages publication
-is independent of runtime release publication. See RELEASING.md for settings
-and publication instructions.
-
-Hosting status (2026-11-03): the user reports `https://getjvm.dev/` now
-points to this repository's GitHub Pages site. An HTTP check reached a
-GitHub response through Cloudflare, currently returning 404 at the root;
-a working landing page is not yet verified. The concrete metadata path
-`/index/metadata/all/linux/x86_64/jdk-latest.tsv` still returns a 302 to
-`https://jbangdev.github.io/jdkdb-index/metadata/all/linux/x86_64/jdk-latest.tsv`.
-
 ## Open items
 
-- **Roadmap investigation: minimum-major selectors by default.** Consider
-  changing `25` from exactly major 25 to major 25 or higher (currently `25+`),
-  with `25!` expressing exactly major 25. The motivation is that a requested
-  Java major more often means a minimum requirement than an exact requirement.
-  Backward compatibility is not a goal. This is an investigation idea, not an
-  adopted selector change; the selector rules above remain current behavior.
-  Investigate parsing ambiguity and whether the overall syntax becomes worse:
-  distro-qualified forms such as `temurin-25!` and `temurin-25`, bounded ranges,
-  full-ID precedence and manually named directories, and the fate of `25+`.
-  Assess `!` quoting and argument handling in supported shells and launchers
-  (including interactive Bash history expansion and cmd.exe delayed expansion),
-  configuration and generated `env` usage comments. Evaluate effects on
-  per-major references, fallback selection, local-first range resolution,
-  `default set N <selector>`, and `uninstall`'s exclusion of ranges. Compare
-  representative command and configuration examples for clarity and convenience before
-  deciding whether to adopt the change in both implementations.
-- **TODO:** extend `tests/powershell.ps1` with offline coverage of the
-  PowerShell network and archive paths: a local `HttpListener` server, index
-  fetching and 304/cache handling, ZIP and `tar.gz` installation, checksum
-  mismatch, traversal and link rejection, HTTP failures. These paths are
-  currently unverified.
-- Junction replacement and interruption on native Cygwin/MSYS2, macOS
-  replacement, real-JDK runs beyond native Git Bash and broader PowerShell
-  platform coverage remain unverified; see tests/README.md.
+Today `25` selects exactly major 25 and `25+` accepts later majors. One open
+question is whether `25` should express the minimum and `25!` the exact
+major. Shell quoting of `!`, distro-qualified selectors and per-major defaults
+would affect that choice.
