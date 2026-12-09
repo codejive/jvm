@@ -2,31 +2,26 @@
 
 ## Project contract
 
-Read `SPEC.md` before changing behavior. It is the source of truth for product
-requirements, interfaces, storage, platform support, and deferred features.
-This file describes how to work on the project. Keep that division intact.
-
-The user authorized discovery on 2026-10-29 and extended the milestone on
-2026-10-30 to `install <selector>` and offline `list`, including
-verified archive extraction, durable manifests, and atomic publication from
-independent temporary directories without a storage lock.
-The optional selector for `list [selector]` was restored on 2026-10-30.
-Persistent defaults and manual shell setup were authorized on 2026-10-30,
-including Windows junctions, first-install selection and replacement on default
-uninstallation. JDK command execution was authorized on 2026-11-01. The user
-subsequently removed the dedicated `shell`/`s` command while retaining `exec`/`x`.
-Broader parent-shell session switching remains deferred.
-The native Windows PowerShell 5.1 entry point `jvm.ps1` was requested on
-2026-11-02; its documented archive boundaries remain in force.
-Uninstallation was authorized on 2026-10-30, with offline
-ID/major/distro-major selection and move-before-delete removal through
-`jvm/tmp/remove-<ID>.XXXXXXXX`. Do not infer further authorization from the
-detailed future requirements in `SPEC.md`.
+Read [SPEC.md](SPEC.md) before changing behavior. It defines the current
+command interfaces, selection rules, storage, dependencies, installers and
+platform support. Work within the scope of the user's request.
 
 Discovery trusts the project-owned TSV index. Index/schema validation and build
 collision checks belong upstream, not in the discovery command. Keep its reader
 small and fast; test filtering, silent ID deduplication, caching and treating
 data as data. Keep installation validation separate from this trusted reader.
+
+## Plan lifecycle
+
+- Use a single root-level `PLAN.md` for the change under design or in progress.
+  Record its scope, proposed behavior, implementation guidance and acceptance
+  cases. A request to prepare a plan authorizes planning only.
+- Keep prospective product questions brief in the spec's
+  [Open items](SPEC.md#open-items) section. Move an idea into `PLAN.md` when
+  it becomes active work.
+- When a planned change lands, incorporate its implemented behavior into
+  `SPEC.md`, update help, examples and tests, and delete `PLAN.md` in the same
+  change. Git history retains completed plans. Between changes the file is absent.
 
 ## Keeping the documents current
 
@@ -35,17 +30,20 @@ data as data. Keep installation validation separate from this trusted reader.
 - Preserve the distinction between user requirements, proposed choices, verified
   upstream behavior, and unresolved decisions. Do not silently promote a proposal
   into a user requirement or claim unimplemented behavior already exists.
-- Keep procedures here rather than duplicating them throughout the spec. Put
-  durable product decisions in the spec, with rationale where useful.
+- Keep contributor procedures here, release and deployment instructions in
+  [RELEASING.md](RELEASING.md), and verification results and gaps in
+  [tests/README.md](tests/README.md).
 - When research changes API assumptions, inspect the live OpenAPI definition and
   representative responses. Record the date and source links in `SPEC.md`.
-  Suggested endpoints must remain explicitly labeled until actually available.
+  Keep proposed endpoints in the active plan until they are in use.
 - Resolve routine implementation choices within authorized scope. Ask for input
   when a choice materially changes scope or a user requirement; present the
   concrete tradeoff and any work already completed.
 
 ## Implementation discipline
 
+- Apply behavior changes to Bash and PowerShell in the same change. Document
+  any platform-specific behavior in `SPEC.md`.
 - Keep the Bash implementation in one file, `jvm`; the requested native
   PowerShell implementation is the separate `jvm.ps1` entry point. Keep fixtures,
   tests, and contributor tooling outside the distributed artifacts. Do not add a

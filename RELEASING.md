@@ -13,6 +13,19 @@
 
 ## Release process
 
+The [release workflow](.github/workflows/release.yml) runs the offline test
+matrix against the tagged revision, creates a draft with all three assets,
+then publishes it. The [packager](tools/package-release.py) preserves the
+script bytes and normalizes archive metadata so identical inputs produce the
+same archive and digest.
+
+The [Pages workflow](.github/workflows/pages.yml) publishes the default
+branch's `web/` directory directly at the site root. Changes to `web/` or
+the Pages workflow trigger deployment, as does a manual dispatch. The workflow
+rejects stale queued revisions. Pages publishes `web/latest.txt` as supplied,
+independently of the release workflow, so publish the named release before
+deploying its pointer.
+
 Replace `VERSION`, `REVIEWED_COMMIT` and `DEFAULT_BRANCH` in the commands below.
 
 1. Set the same version in `jvm` (`VERSION`), `jvm.ps1` (`$script:Version`) and
