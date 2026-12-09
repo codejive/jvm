@@ -36,6 +36,7 @@ export PATH="$TEMP/bin:$PATH"
 bash -c '[ "$BASH_VERSION" = "$1" ]' bash "$BASH_VERSION"
 cd "$ROOT"
 "$BASH_BIN" -n ./jvm
+"$BASH_BIN" tests/update-release-version.sh
 "$BASH_BIN" -n web/install.sh
 for script in tests/*.sh; do "$BASH_BIN" -n "$script"; done
 run_suite() {

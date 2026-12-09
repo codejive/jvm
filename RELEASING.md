@@ -26,36 +26,62 @@ rejects stale queued revisions. Pages publishes `web/latest.txt` as supplied,
 independently of the release workflow, so publish the named release before
 deploying its pointer.
 
+### Before tagging, update and verify the release version
+
+Prepare the release on a branch so the default branch continues to serve the
+published version through Pages. From the repository root, run the
+[version updater](tools/update-release-version.sh) with the new bare
+`major.minor.patch` in place of `VERSION`:
+
+```sh
+bash tools/update-release-version.sh VERSION
+git diff
+```
+
+Review the runtime versions, PowerShell HTTP User-Agent and version test,
+both pinned README installation examples, and `web/latest.txt`. The updater
+also sets the [release notes](RELEASE_NOTES.md) heading and uses the prior
+heading for “Changes since”. Verify that baseline against the previous tag
+and edit the notes to describe the new release.
+
+From the repository root, replace `PREVIOUS_VERSION` with the old bare version
+and review every match in tracked files for a missed release reference:
+
+```sh
+git grep -n -F -e 'PREVIOUS_VERSION' -- .
+```
+
+JDK versions, installer test fixtures and historical verification records can
+legitimately contain the old number. Review matches in context. Commit and
+review the complete version update before tagging.
+
+### Tag and publish
+
 Replace `VERSION`, `REVIEWED_COMMIT` and `DEFAULT_BRANCH` in the commands below.
 
-1. Set the same version in `jvm` (`VERSION`), `jvm.ps1` (`$script:Version`) and
-   `web/latest.txt`. The text file must end with one LF. Update the PowerShell
-   HTTP User-Agent, version-output test and pinned README examples to agree.
-   Prepare [release notes](RELEASE_NOTES.md) describing changes since the previous
-   tag. Commit and review the changes before tagging.
-2. Tag the reviewed commit and push the tag:
+1. Tag the reviewed version-update commit and push the tag:
 
    ```sh
    git tag vVERSION REVIEWED_COMMIT
    git push origin refs/tags/vVERSION
    ```
 
-3. Start the release workflow:
+2. Start the release workflow:
 
    ```sh
    gh workflow run release.yml --repo codejive/jvm --ref DEFAULT_BRANCH -f tag=vVERSION
    ```
 
-4. Wait for the workflow to pass and the release to be published. Confirm that
+3. Wait for the workflow to pass and the release to be published. Confirm that
    it contains `jvm.tar.gz`, `jvm.tar.gz.sha256` and `latest.txt`. If publication
    fails, inspect and remove any incomplete draft before retrying.
-5. Merge the reviewed changes into the default branch. Changes to `web/`
+4. Merge the reviewed changes into the default branch. Changes to `web/`
    automatically publish Pages. To publish manually:
 
    ```sh
    gh workflow run pages.yml --repo codejive/jvm --ref DEFAULT_BRANCH
    ```
 
-6. Confirm `https://getjvm.dev/latest.txt` shows the released version and that
+5. Confirm `https://getjvm.dev/latest.txt` shows the released version and that
    `/install.sh` and `/install.ps1` are available. Test the README installation
    commands in a disposable home before announcing the release.

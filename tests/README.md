@@ -333,8 +333,11 @@ missing/duplicate/extra entries, traversal, absolute names, symbolic/hard links,
 directories and empty payloads. Rejection preserves installed files and the
 ownership record. `tests/generate-archives.py` regenerates the tiny checked-in
 inert fixtures; it is not needed to run the offline installer suites.
+`bash tests/update-release-version.sh` exercises the pre-tag updater in a
+temporary checkout copy, including invalid input, a missing release field,
+preservation of unrelated version text and repeated updates.
 `python tests/release-tooling.py` checks reproducible packaging, the release
-pointer, exact archive contents and the Pages preflight with fake HTTP responses.
+pointer, exact archive contents and the archive checksum.
 
 Local verification passed 24 Bash installer groups under Git Bash (simulated
 Unix host) and 16 native Windows PowerShell 5.1 groups, including real Windows
